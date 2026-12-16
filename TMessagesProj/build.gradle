@@ -48,6 +48,9 @@ tasks.configureEach { task ->
 idea {
     module {
         excludeDirs += [
+            file('jni/twidget/twidget'),
+            file('jni/twidget/widget-sandbox'),
+            file('jni/twidget/nova-safe'),
             file('jni/td'),
             file('jni/third_party/absl'),
             file('jni/third_party/boringssl'),
@@ -56,8 +59,9 @@ idea {
             file('jni/third_party/libvpx'),
             file('jni/third_party/libyuv'),
             file('jni/third_party/openh264'),
+            file('jni/third_party/libsrtp'),
+            file('jni/third_party/sframe'),
             file('jni/third_party/xiph'),
-            file('jni/third_party/wamr'),
             file('jni/third_party/libprisma'),
             file('jni/third_party/boost-regex'),
             file('jni/tgcalls'),
@@ -83,12 +87,17 @@ configurations.all {
 }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     implementation 'androidx.core:core:1.16.0'
+    // Used directly (MutableIntList etc.). Since AGP 9 the compile classpath is no longer aligned
+    // with the runtime one, so the version that ships in the APK has to be declared here.
+    implementation 'androidx.collection:collection:1.4.2'
     implementation 'androidx.palette:palette:1.0.0'
     implementation 'androidx.exifinterface:exifinterface:1.3.6'
     implementation 'androidx.dynamicanimation:dynamicanimation:1.0.0'
     implementation "androidx.sharetarget:sharetarget:1.2.0"
     implementation 'androidx.interpolator:interpolator:1.0.0'
+    implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.0.0'
     implementation 'androidx.biometric:biometric:1.1.0'
     implementation 'androidx.webkit:webkit:1.14.0'
 
@@ -141,12 +150,15 @@ dependencies {
         exclude group: 'ru.noties', module: 'jlatexmath-android'
     }
 
-    api project(":TMessagesProj_Modules:media3:media-lib-exoplayer")
-    api project(":TMessagesProj_Modules:media3:media-lib-exoplayer-dash")
-    api project(":TMessagesProj_Modules:media3:media-lib-exoplayer-hls")
-    api project(":TMessagesProj_Modules:media3:media-lib-decoder-ffmpeg")
-    api project(":TMessagesProj_Modules:media3:media-lib-session")
-    api project(':jlatexmath')
+    // Built from TMessagesProj_Modules/media (included build, see settings.gradle).
+    def media3Version = '1.11.1'
+    api "androidx.media3:media3-exoplayer:$media3Version"
+    api "androidx.media3:media3-exoplayer-dash:$media3Version"
+    api "androidx.media3:media3-exoplayer-hls:$media3Version"
+    api "androidx.media3:media3-decoder-ffmpeg:$media3Version"
+    api "androidx.media3:media3-session:$media3Version"
+    api project(':TMessagesProj_Modules:jlatexmath')
+    api project(':TMessagesProj_Modules:webrtc')
 
 //    implementation 'com.google.mlkit:translate:17.0.3'
 
@@ -158,7 +170,7 @@ dependencies {
 }
 
 android {
-    compileSdkVersion 36
+    compileSdk 36
     buildToolsVersion '36.0.0'
     ndkVersion "27.2.12479018"
 
@@ -172,25 +184,23 @@ android {
     // IWidgetEngine: the widget engine's isolated process (WidgetEngineService).
     buildFeatures {
         aidl true
+        buildConfig true
     }
 
-    lintOptions {
-        disable 'MissingTranslation'
-        disable 'ExtraTranslation'
-        disable 'BlockedPrivateApi'
+    lint {
+        disable += ['MissingTranslation', 'ExtraTranslation', 'BlockedPrivateApi']
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
 
         coreLibraryDesugaringEnabled true
     }
 
     defaultConfig {
         buildConfigField "boolean", "TG_TUNNEL_LOGS_ENABLED", tunnelLogsValue
-        minSdkVersion 23
-        targetSdkVersion 36
+        minSdk 23
         buildConfigField "int", "TG_APP_ID", getRequiredGradleProperty("TG_APP_ID")
         buildConfigField "String", "TG_APP_HASH", "\"" + getRequiredGradleProperty("TG_APP_HASH") + "\""
 
@@ -613,7 +623,7 @@ tasks.register("verifyWireGuardStaticGuards") {
         if (!nativeInstanceText.contains("Instance.Proxy proxy")) {
             throw new GradleException("NativeInstance.makeGroup must accept a proxy for WireGuard group-call routing")
         }
-        def livePlayerText = file("src/main/java/org/telegram/ui/Stories/LivePlayer.java").text
+        def livePlayerText = file("src/main/java/org/telegram/ui/Stories/RtcLivePlayer.java").text
         ["TunnelManager.getVoipProxySettings", "PROTOCOL_TUNNEL"].each { token ->
             if (!livePlayerText.contains(token)) {
                 throw new GradleException("LivePlayer group-call streaming must route through tunnel token '${token}'")
@@ -633,62 +643,31 @@ tasks.register("verifyWireGuardStaticGuards") {
                 throw new GradleException("CMake must use prepared tgcalls sources, not stale or unpatched copies: ${cmake}")
             }
         }
-        def groupNetworkManagerText = new File(tunnelTgcallsSources.get().asFile, "tgcalls/group/GroupNetworkManager.cpp").text
-        ["IsTunnelProxy", "CreateTunnelPacketSocketFactory", "CreateTunnelNetworkManager", "CreateTunnelAsyncDnsResolverFactory", "nativeProxy", "set_proxy", "PROXY_HTTPS", "PORTALLOCATOR_DISABLE_UDP", "PORTALLOCATOR_DISABLE_STUN", "CF_REFLEXIVE", "CF_HOST"].each { token ->
-            if (!groupNetworkManagerText.contains(token)) {
-                throw new GradleException("GroupNetworkManager must route tunnel VoIP through tunnel sockets token '${token}'")
+        def sourceChecks = [
+                "group/GroupNetworkManager.cpp": ["useTunnel"],
+                "group/GroupInstanceReferenceImpl.cpp": ["IsTunnelProxy(descriptor.proxy.get())", "pcDeps.async_dns_resolver_factory"],
+                "v2/NativeNetworkingImpl.cpp": ["_underlyingSocketFactory = nullptr", "CF_HOST", "CF_REFLEXIVE"],
+                "v2/InstanceV2ReferenceImpl.cpp": ["reflectorFactory = nullptr", "?transport=tcp", "kTcpCandidatePolicyEnabled", "CF_RELAY"],
+                "v2/InstanceV2CompatImpl.cpp": ["reflectorFactory = nullptr", "?transport=tcp", "kTcpCandidatePolicyEnabled", "CF_RELAY"]
+        ]
+        sourceChecks.each { path, extra ->
+            def routedSource = new File(tunnelTgcallsSources.get().asFile, "tgcalls/${path}").text
+            def tokens = ["CreateTunnelPacketSocketFactory", "CreateTunnelNetworkManager", "CreateTunnelAsyncDnsResolverFactory"] + extra
+            if (path.startsWith("v2/")) {
+                tokens += ["CreateSocks5SocketFactory", "PORTALLOCATOR_DISABLE_UDP_RELAY", "PORTALLOCATOR_DISABLE_STUN", "socksProxy && (!server.isTurn || !server.isTcp)"]
+            }
+            tokens.each { token ->
+                if (!routedSource.contains(token)) throw new GradleException("${path} is missing route policy: ${token}")
             }
         }
-        def networkManagerText = new File(tunnelTgcallsSources.get().asFile, "tgcalls/NetworkManager.cpp").text
-        if (!networkManagerText.contains("tunnelProxy ? nullptr : _thread->socketserver()")) {
-            throw new GradleException("Legacy reflector TCP must not receive a device socket factory in tunnel mode")
+        def socketFactory = file("jni/voip/Socks5SocketFactory.cpp").text
+        ["type != SOCK_STREAM", "new webrtc::AsyncSocksProxySocket", "BufferedReadAdapter::Connect(proxy_)", "Socks5Handshake"].each { token ->
+            if (!socketFactory.contains(token)) throw new GradleException("Missing SOCKS5 CONNECT policy: ${token}")
         }
-        ["IsTunnelProxy", "CreateTunnelPacketSocketFactory", "CreateTunnelNetworkManager", "CreateTunnelAsyncDnsResolverFactory", "nativeProxy", "!_enableP2P || (nativeProxy && !httpConnectProxy)", "server.isTcp && !nativeProxy && !tunnelProxy", "PROTO_UDP", "PROTO_TCP", "CF_REFLEXIVE", "CF_HOST"].each { token ->
-            if (!networkManagerText.contains(token)) {
-                throw new GradleException("NetworkManager must keep private VoIP P2P/relay on tunnel sockets token '${token}'")
-            }
-        }
-        if (networkManagerText.contains("if (!_enableP2P || httpConnectProxy)")) {
-            throw new GradleException("NetworkManager must not disable P2P merely because tunnel sockets are present")
-        }
-        def nativeNetworkingV2Text = new File(tunnelTgcallsSources.get().asFile, "tgcalls/v2/NativeNetworkingImpl.cpp").text
-        [networkManagerText, nativeNetworkingV2Text].each { text ->
-            if (!(text =~ /if \(!_enableP2P[^\n]*\)\s*\{[^}]*candidateFilter &= ~\(cricket::CF_HOST \| cricket::CF_REFLEXIVE\);/)) {
-                throw new GradleException("Private P2P opt-out must filter TCP host and reflexive candidates, including tunnel mode")
-            }
-        }
-        ["IsTunnelProxy(_proxy)", "CreateTunnelPacketSocketFactory", "CreateTunnelNetworkManager", "CreateTunnelAsyncDnsResolverFactory", "_underlyingSocketFactory = nullptr", "nativeProxy", "!_enableP2P || (nativeProxy && !httpConnectProxy)", "nativeProxy && !server.isTcp", "CF_REFLEXIVE", "CF_HOST", "!_enableTCP && !nativeProxy && !tunnelProxy"].each { token ->
-            if (!nativeNetworkingV2Text.contains(token)) {
-                throw new GradleException("NativeNetworkingImpl must route V2 private VoIP through tunnel sockets token '${token}'")
-            }
-        }
-        def instanceV2ReferenceText = new File(tunnelTgcallsSources.get().asFile, "tgcalls/v2/InstanceV2ReferenceImpl.cpp").text
-        ["IsTunnelProxy", "CreateTunnelPacketSocketFactory", "CreateTunnelNetworkManager", "CreateTunnelAsyncDnsResolverFactory", "async_dns_resolver_factory", "nativeProxy", "!_enableP2P || !httpConnectProxy", "_enableP2P && (!nativeProxy || httpConnectProxy)", "nativeProxy && server.isTurn && !server.isTcp", "kTcpCandidatePolicyEnabled", "server.isTcp && !nativeProxy && !tunnelProxy", "?transport=tcp"].each { token ->
-            if (!instanceV2ReferenceText.contains(token)) {
-                throw new GradleException("InstanceV2ReferenceImpl must route reference VoIP through tunnel sockets token '${token}'")
-            }
+        if (!file("src/main/java/org/telegram/tgnet/ConnectionsManager.java").text.contains("native_setRustEngine(currentAccount, false)")) {
+            throw new GradleException("All accounts must use tunnel-aware tgnet")
         }
         def reflectorPortText = new File(tunnelTgcallsSources.get().asFile, "tgcalls/v2/ReflectorPort.cpp").text
-        def basicSocketFactoryText = file("jni/voip/webrtc/p2p/base/basic_packet_socket_factory.cc").text
-        [reflectorPortText, basicSocketFactoryText].each { text ->
-            if (!text.contains("PROXY_SOCKS5") || !text.contains("new AsyncSocksProxySocket") && !text.contains("new rtc::AsyncSocksProxySocket")) {
-                throw new GradleException("Ordinary SOCKS5 call sockets must negotiate CONNECT instead of dialing the relay directly")
-            }
-        }
-        [networkManagerText, nativeNetworkingV2Text, instanceV2ReferenceText].each { text ->
-            if (!text.contains("PORTALLOCATOR_DISABLE_UDP_RELAY") || !text.contains("nativeProxy &&")) {
-                throw new GradleException("Ordinary call proxies must suppress UDP relay; SOCKS5 UDP ASSOCIATE is unsupported")
-            }
-        }
-        def callCoreHostText = new File(tunnelTgcallsSources.get().asFile, "tgcalls/v2wasm/CallCoreHost.cpp").text
-        if (!callCoreHostText.contains("PORTALLOCATOR_DISABLE_UDP_RELAY") || !callCoreHostText.contains("nativeProxy && server.isTurn && !server.isTcp")) {
-            throw new GradleException("Pump proxy calls must use TCP relays without restricting tunnel UDP")
-        }
-        ["_proxy(std::move(descriptor.proxy))", "IsTunnelProxy(_proxy.get())", "CreateTunnelPacketSocketFactory", "CreateTunnelNetworkManager", "CreateTunnelAsyncDnsResolverFactory", "async_dns_resolver_factory", "if (nativeProxy)", "?transport=tcp", "applyRoutePolicy(peerConnectionConfiguration)", "applyRoutePolicy(configuration)", "!_enableP2P || (nativeProxy && !httpConnectProxy)", "CF_HOST", "CF_REFLEXIVE"].each { token ->
-            if (!callCoreHostText.contains(token)) {
-                throw new GradleException("CallCoreHost must enforce descriptor routing for both native and WASM cores token '${token}'")
-            }
-        }
         ["underlying_socket_factory_", "socket_factory()->CreateClientTcpSocket", "kTunnelTcpRawReflectorOption"].each { token ->
             if (!reflectorPortText.contains(token)) {
                 throw new GradleException("ReflectorPort must use the tunnel packet socket factory when no underlying socket factory is available token '${token}'")
@@ -817,35 +796,39 @@ tasks.register("testTunnelTgcallsPreparation", Exec) {
     commandLine "python3", "-B", "-m", "unittest", "discover", "-s", "Tools/tests", "-p", "test_prepare_tgcalls.py"
 }
 
-tasks.register("testVoipSocks5") {
+abstract class TunnelHostCheck extends DefaultTask {
+    @javax.inject.Inject abstract ExecOperations getExecOperations()
+}
+
+tasks.register("testVoipSocks5", TunnelHostCheck) {
     group = "verification"
     description = "Tests SOCKS5 CONNECT negotiation without an emulator. Requires a host C++17 compiler."
     doLast {
         def outputDir = layout.buildDirectory.dir("voip-socks5-tests").get().asFile
         outputDir.mkdirs()
         def binary = new File(outputDir, "socks5-test")
-        exec {
+        execOperations.exec {
             commandLine System.getenv("CXX") ?: "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                    "-I", file("jni/voip/webrtc"), file("src/test/cpp/Socks5HandshakeTest.cpp"), "-o", binary
+                    "-I", file("jni/voip"), file("src/test/cpp/Socks5HandshakeTest.cpp"), "-o", binary
         }
-        exec { commandLine binary }
+        execOperations.exec { commandLine binary }
         def policyBinary = new File(outputDir, "network-address-policy-test")
-        exec {
+        execOperations.exec {
             commandLine System.getenv("CXX") ?: "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                     "-I", file("jni"), file("src/test/cpp/NetworkAddressPolicyTest.cpp"), "-o", policyBinary
         }
-        exec { commandLine policyBinary }
+        execOperations.exec { commandLine policyBinary }
         def attemptBinary = new File(outputDir, "tunnel-connect-attempt-test")
-        exec {
+        execOperations.exec {
             commandLine System.getenv("CXX") ?: "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                     "-I", file("jni"), file("src/test/cpp/TunnelConnectAttemptTest.cpp"), "-pthread", "-o", attemptBinary
         }
-        exec { commandLine attemptBinary }
+        execOperations.exec { commandLine attemptBinary }
     }
 }
 
 
-tasks.register("testTunnelLogging") {
+tasks.register("testTunnelLogging", TunnelHostCheck) {
     group = "verification"
     description = "Checks tunnel logging independently of app logging, with the build switch on and off."
     doLast {
@@ -853,12 +836,12 @@ tasks.register("testTunnelLogging") {
         outputDir.mkdirs()
         [0, 1].each { enabled ->
             def binary = new File(outputDir, "tunnel-logging-${enabled}")
-            exec {
+            execOperations.exec {
                 commandLine System.getenv("CXX") ?: "c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                         "-DTG_TUNNEL_LOGS_ENABLED=${enabled}", "-I", file("src/test/cpp/tunnel_logging"),
                         "-I", file("jni"), file("src/test/cpp/TunnelLoggingTest.cpp"), file("jni/tg_tunnel/TunnelLog.cpp"), "-pthread", "-o", binary
             }
-            exec { commandLine binary }
+            execOperations.exec { commandLine binary }
         }
     }
 }

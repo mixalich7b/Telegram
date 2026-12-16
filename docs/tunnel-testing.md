@@ -76,9 +76,8 @@ After upstream merges, synchronize submodules to their recorded gitlinks with
 An older local submodule checkout can otherwise hide a patch-base mismatch that
 fails on a clean checkout or CI.
 
-After the Telegram 13.2.2 merge, device smoke tests should include IPv4-only
-tunnel profiles with dual-stack relay endpoints and private 18/19 video calls
-(reference/native pump), including camera enable/disable and P2P enabled/disabled.
+Device smoke tests should include IPv4-only profiles with dual-stack relays,
+private custom and reference video calls, camera enable/disable and P2P on/off.
 Check both call directions and group/live playback with WireGuard and AmneziaWG.
 Native compilation and static guards validate the integration shape; they do not
 prove connectivity to a real server or successful call negotiation.
@@ -352,9 +351,8 @@ accidentally:
   direct Go TCP/UDP tunnel socket bridge; private P2P UDP/STUN/ICE candidates
   remain available when Telegram allows P2P, but their sockets use the tunnel;
 - private Java call creation forwards the selected proxy instead of `null`;
-- native/WASM pump host retains descriptor routing and applies route policy on
-  both creation and reconfiguration; legacy reflector TCP has no device socket
-  factory in tunnel mode;
+- both group engines use tunnel sockets and tunnel DNS in routed sessions;
+  private reflector TCP has no device socket factory in tunnel mode;
 - tunnel VoIP DNS uses `tgTunnelLookupHost`, reflector TCP uses raw reflector
   framing, and WebRTC TLS socket wrapping uses `SSLAdapter` over the Go tunnel
   TCP handle;
@@ -457,9 +455,9 @@ private P2P/relay, group and live sessions in the server-backed smoke test.
 Verify that the proxy/tunnel entry remains available before login. Static
 guards do not replace route-switching UI or real-server checks.
 
-### Native/WASM Call Routing
+### Private and group call routing
 
-On arm64, exercise both 18.0.0 and 19.0.0 with WG and AWG. Cover P2P on/off,
+Exercise custom and reference private and group calls with WG and AWG. Cover P2P on/off,
 UDP relay, TCP-only TURN, hostname TURN with tunnel DNS, session reconfiguration,
 and stopped/restarted tunnel runtimes. Capture traffic to confirm no direct
 relay/peer or system DNS bypass when tunnel-for-calls is enabled. Repeat with

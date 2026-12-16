@@ -1,10 +1,10 @@
-#include "rtc_base/socks5_handshake.h"
+#include "Socks5Handshake.h"
 
 #include <cassert>
 #include <iostream>
 #include <vector>
 
-using rtc::Socks5Handshake;
+using webrtc::Socks5Handshake;
 using Bytes = std::vector<uint8_t>;
 
 static Bytes Drain(Socks5Handshake &client) {

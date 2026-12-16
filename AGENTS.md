@@ -110,12 +110,12 @@ AmneziaWG peer.
   - `TMessagesProj/jni/voip/org_telegram_messenger_voip_Instance.cpp`
   - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/Instance.h`
   - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/TunnelPacketSocketFactory.cpp`
-  - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/NetworkManager.cpp`
   - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/v2/NativeNetworkingImpl.cpp`
   - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/v2/InstanceV2ReferenceImpl.cpp`
-  - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/v2wasm/CallCoreHost.cpp`
+  - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/v2/InstanceV2CompatImpl.cpp`
 - Group/live VoIP routing:
-  - `TMessagesProj/src/main/java/org/telegram/ui/Stories/LivePlayer.java`
+  - `TMessagesProj/src/main/java/org/telegram/ui/Stories/RtcLivePlayer.java`
+  - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/group/GroupInstanceReferenceImpl.cpp`
   - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/group/GroupInstanceCustomImpl.cpp`
   - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/group/GroupInstanceImpl.h`
   - `TMessagesProj/build/generated/tunnel-tgcalls/tgcalls/group/GroupNetworkManager.cpp`
@@ -172,6 +172,8 @@ AmneziaWG peer.
 - Network changes should call the native refresh path. If native bind refresh
   fails, restart the runtime and reapply proxy settings; if restart fails, fail
   closed.
+- Keep the upstream Rust MTProto engine disabled for every account until it can
+  enforce tunnel routing across live route changes.
 - tgnet tunnel routing uses the direct native tunnel TCP transport, not a
   loopback SOCKS/HTTP proxy.
 - Profile contents are encrypted separately from `mainconfig`; only route state
@@ -300,19 +302,15 @@ AmneziaWG peer.
   caches. Use Gradle `Delete` without following symlinks; handle
   read-only Go cache directories before deletion. Keep host Go test caches under
   the module build directory. Do not delete SDK/NDK or shared Gradle caches.
-- Private VoIP has multiple native paths. When changing routing, audit:
-  - legacy/private `NetworkManager.cpp`;
-  - V2 custom `NativeNetworkingImpl.cpp`;
-  - V2 reference `InstanceV2ReferenceImpl.cpp`;
-  - native/WASM pump `v2wasm/CallCoreHost.cpp` (18.0.0/19.0.0 on arm64);
-  - group `GroupNetworkManager.cpp`.
-- The pump host must retain descriptor proxy routing on creation and
-  reconfiguration, including tunnel DNS and P2P restrictions. Core commands
-  must not widen the descriptor route policy.
-- Legacy reflector factories must receive no underlying device socket factory
-  in tunnel mode.
-- Private V2 reference and pump networking must retain TCP TURN servers with
-  `?transport=tcp` when a proxy is present.
+- Audit private V2 custom, reference and compatibility paths, and both custom
+  and reference group engines when changing socket or DNS routing.
+- The Android build excludes the legacy network manager and native/WASM pump.
+  Reintroducing either requires porting its tunnel policy before registration.
+- Reflector factories must receive no device socket factory in tunnel mode.
+- Private V2 reference and compatibility paths must retain TCP TURN servers
+  with `?transport=tcp` when a proxy is present.
+- WebRTC is a pinned submodule. Maintain its global IPv6 policy changes in
+  `patches/webrtc` and compile its prepared translation units.
 - Active VoIP sessions are not dynamically rerouted by UI toggles. New sessions
   read the current tunnel settings at creation time.
 

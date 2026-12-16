@@ -37,12 +37,12 @@ def prepare(source, output, series):
     if source == output or source in output.parents or output in source.parents:
         raise ValueError("Output must be separate from the upstream source tree")
     if Path(git(source, "rev-parse", "--show-toplevel").decode().strip()).resolve() != source:
-        raise ValueError("Source must be an initialized tgcalls repository root")
+        raise ValueError("Source must be an initialized submodule repository root")
     revision = (series.parent / "upstream-revision").read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid upstream revision")
     if git(source, "rev-parse", "HEAD").decode().strip() != revision:
-        raise ValueError("tgcalls revision differs from patches/tgcalls/upstream-revision; update submodules")
+        raise ValueError("Source revision differs from pinned upstream-revision; update submodules")
     patches = []
     for name in series.read_text().splitlines():
         name = name.strip()
@@ -54,7 +54,12 @@ def prepare(source, output, series):
         patches.append((name, path.read_bytes()))
     if not patches:
         raise ValueError("Empty tunnel patch series")
+    manifest = series.parent / "sources"
+    sources = manifest.read_text().splitlines() if manifest.exists() else ["tgcalls"]
+    if not sources or any(not p or Path(p).is_absolute() or ".." in Path(p).parts for p in sources):
+        raise ValueError("Invalid source manifest")
     fingerprint = hashlib.sha256()
+    fingerprint.update(json.dumps(sources).encode())
     for data in [revision.encode(), Path(__file__).read_bytes(), series.read_bytes()]:
         fingerprint.update(data)
     for name, data in patches:
@@ -77,7 +82,7 @@ def prepare(source, output, series):
             prepared = Path(temp) / "sources"
             prepared.mkdir()
             # Archive objects, never the possibly dirty developer checkout.
-            archive = git(source, "archive", "--format=tar", revision, "tgcalls")
+            archive = git(source, "archive", "--format=tar", revision, "--", *sources)
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
                 for member in tar.getmembers():
                     path = Path(member.name)

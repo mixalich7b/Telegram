@@ -1,5 +1,5 @@
 diff --git a/tgcalls/Instance.h b/tgcalls/Instance.h
-index 54a8e149e2319b275a5685efd46363525fbfd064..cef010812cd065bfe4e0e259b0ae37ee14ad61e8 100644
+index 4658640..0027314 100644
 --- a/tgcalls/Instance.h
 +++ b/tgcalls/Instance.h
 @@ -38,10 +38,17 @@ struct FilePath {
@@ -20,142 +20,12 @@ index 54a8e149e2319b275a5685efd46363525fbfd064..cef010812cd065bfe4e0e259b0ae37ee
  };
  
  struct RtcServer {
-diff --git a/tgcalls/NetworkManager.cpp b/tgcalls/NetworkManager.cpp
-index b1dd5898569e4b355e70ebe2d01bd84c3bf951a7..912b0bd28eae83a176bf27c5e2b615686b651718 100644
---- a/tgcalls/NetworkManager.cpp
-+++ b/tgcalls/NetworkManager.cpp
-@@ -4,6 +4,7 @@
- 
- #include "p2p/base/basic_packet_socket_factory.h"
- #include "v2/ReflectorRelayPortFactory.h"
-+#include "TunnelPacketSocketFactory.h"
- #include "p2p/client/basic_port_allocator.h"
- #include "p2p/base/p2p_transport_channel.h"
- #include "p2p/base/basic_async_resolver_factory.h"
-@@ -108,15 +109,20 @@ NetworkManager::~NetworkManager() {
- }
- 
- void NetworkManager::start() {
--    _socketFactory.reset(new rtc::BasicPacketSocketFactory(_thread->socketserver()));
--
--    _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _thread->socketserver());
-+    const bool tunnelProxy = IsTunnelProxy(_proxy.get());
-+    if (tunnelProxy) {
-+        _socketFactory = CreateTunnelPacketSocketFactory(_thread);
-+        _networkManager = CreateTunnelNetworkManager();
-+    } else {
-+        _socketFactory.reset(new rtc::BasicPacketSocketFactory(_thread->socketserver()));
-+        _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _thread->socketserver());
-+    }
-     
-     if (_enableStunMarking) {
-         _turnCustomizer.reset(new TurnCustomizerImpl());
-     }
-     
--    _relayPortFactory.reset(new ReflectorRelayPortFactory(_rtcServers, false, 0, _thread->socketserver(), false));
-+    _relayPortFactory.reset(new ReflectorRelayPortFactory(_rtcServers, false, 0, tunnelProxy ? nullptr : _thread->socketserver(), false));
-     
-     _portAllocator.reset(new cricket::BasicPortAllocator(_networkManager.get(), _socketFactory.get(), _turnCustomizer.get(), _relayPortFactory.get()));
- 
-@@ -127,22 +133,26 @@ void NetworkManager::start() {
-         cricket::PORTALLOCATOR_ENABLE_IPV6 |
-         cricket::PORTALLOCATOR_ENABLE_IPV6_ON_WIFI;
-     
--    if (!_enableTCP) {
-+    const bool httpConnectProxy = _proxy && _proxy->protocol == Proxy::Protocol::HttpConnect;
-+    const bool nativeProxy = _proxy && !tunnelProxy;
-+    if (!_enableTCP && !nativeProxy && !tunnelProxy) {
-         flags |= cricket::PORTALLOCATOR_DISABLE_TCP;
-     }
--    if (!_enableP2P) {
-+    if (!_enableP2P || (nativeProxy && !httpConnectProxy)) {
-         flags |= cricket::PORTALLOCATOR_DISABLE_UDP;
-         flags |= cricket::PORTALLOCATOR_DISABLE_STUN;
-         uint32_t candidateFilter = _portAllocator->candidate_filter();
--        candidateFilter &= ~(cricket::CF_REFLEXIVE);
-+        // TCP can still gather active host candidates without a listening socket.
-+        candidateFilter &= ~(cricket::CF_HOST | cricket::CF_REFLEXIVE);
-         _portAllocator->SetCandidateFilter(candidateFilter);
-     }
-     
-     _portAllocator->set_step_delay(cricket::kMinimumStepDelay);
-     
--    if (_proxy) {
-+    if (nativeProxy) {
-+        flags |= cricket::PORTALLOCATOR_DISABLE_UDP_RELAY;
-         rtc::ProxyInfo proxyInfo;
--        proxyInfo.type = rtc::ProxyType::PROXY_SOCKS5;
-+        proxyInfo.type = _proxy->protocol == Proxy::Protocol::HttpConnect ? rtc::ProxyType::PROXY_HTTPS : rtc::ProxyType::PROXY_SOCKS5;
-         proxyInfo.address = rtc::SocketAddress(_proxy->host, _proxy->port);
-         proxyInfo.username = _proxy->login;
-         proxyInfo.password = rtc::CryptString(TgCallsCryptStringImpl(_proxy->password));
-@@ -156,16 +166,19 @@ void NetworkManager::start() {
-     std::vector<cricket::RelayServerConfig> turnServers;
- 
-     for (auto &server : _rtcServers) {
--        if (server.isTcp) {
-+        if (server.isTcp && !nativeProxy && !tunnelProxy) {
-             continue;
-         }
-         
-         if (server.isTurn) {
-+            if (nativeProxy && !server.isTcp) {
-+                continue;
-+            }
-             turnServers.push_back(cricket::RelayServerConfig(
-                 rtc::SocketAddress(server.host, server.port),
-                 server.login,
-                 server.password,
--                cricket::PROTO_UDP
-+                server.isTcp ? cricket::PROTO_TCP : cricket::PROTO_UDP
-             ));
-         } else {
-             rtc::SocketAddress stunAddress = rtc::SocketAddress(server.host, server.port);
-@@ -175,7 +188,11 @@ void NetworkManager::start() {
- 
-     _portAllocator->SetConfiguration(stunServers, turnServers, 2, webrtc::NO_PRUNE, _turnCustomizer.get());
- 
--    _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
-+    if (tunnelProxy) {
-+        _asyncResolverFactory = CreateTunnelAsyncDnsResolverFactory(_thread);
-+    } else {
-+        _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
-+    }
- 
-     webrtc::IceTransportInit iceTransportInit;
-     iceTransportInit.set_port_allocator(_portAllocator.get());
-diff --git a/tgcalls/NetworkManager.h b/tgcalls/NetworkManager.h
-index 51f4c071102781d2c506786faefc99ebc4229ea9..61c70935c738f2dfd864da77179c9ebde990ae1d 100644
---- a/tgcalls/NetworkManager.h
-+++ b/tgcalls/NetworkManager.h
-@@ -18,8 +18,8 @@
- #include <memory>
- 
- namespace rtc {
--class BasicPacketSocketFactory;
--class BasicNetworkManager;
-+class PacketSocketFactory;
-+class NetworkManager;
- class PacketTransportInternal;
- struct NetworkRoute;
- } // namespace rtc
-@@ -98,8 +98,8 @@ private:
- 	std::function<void(Message &&)> _sendSignalingMessage;
- 
-     std::unique_ptr<rtc::NetworkMonitorFactory> _networkMonitorFactory;
--	std::unique_ptr<rtc::BasicPacketSocketFactory> _socketFactory;
--	std::unique_ptr<rtc::BasicNetworkManager> _networkManager;
-+	std::unique_ptr<rtc::PacketSocketFactory> _socketFactory;
-+	std::unique_ptr<rtc::NetworkManager> _networkManager;
-     std::unique_ptr<webrtc::TurnCustomizer> _turnCustomizer;
-     std::unique_ptr<cricket::RelayPortFactoryInterface> _relayPortFactory;
- 	std::unique_ptr<cricket::BasicPortAllocator> _portAllocator;
 diff --git a/tgcalls/TunnelPacketSocketFactory.cpp b/tgcalls/TunnelPacketSocketFactory.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247f2cb8a2c
+index 0000000..f3932a4
 --- /dev/null
 +++ b/tgcalls/TunnelPacketSocketFactory.cpp
-@@ -0,0 +1,1115 @@
+@@ -0,0 +1,1118 @@
 +#include "TunnelPacketSocketFactory.h"
 +
 +#include "api/async_dns_resolver.h"
@@ -170,7 +40,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +#include "rtc_base/ssl_adapter.h"
 +#include "rtc_base/time_utils.h"
 +
-+#include <android/log.h>
++#include "tg_tunnel/TunnelLog.h"
 +#include <arpa/inet.h>
 +#include <dlfcn.h>
 +#include <errno.h>
@@ -191,7 +61,6 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +namespace tgcalls {
 +namespace {
 +
-+constexpr const char *kTag = "Telegram/TunnelVoip";
 +constexpr size_t kMaxPacketSize = 64 * 1024;
 +constexpr size_t kTcpPacketLengthSize = 2;
 +constexpr size_t kStunHeaderSize = 20;
@@ -226,7 +95,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        _handle = dlopen("libtg-tunnel-go.so", RTLD_NOW);
 +        if (_handle == nullptr) {
 +            const char *error = dlerror();
-+            __android_log_print(ANDROID_LOG_ERROR, kTag, "dlopen libtg-tunnel-go.so failed: %s", error != nullptr ? error : "unknown");
++            TG_TUNNEL_LOG_E("dlopen libtg-tunnel-go.so failed: %s", error != nullptr ? error : "unknown");
 +            return false;
 +        }
 +        isRunning = reinterpret_cast<IsRunningFunc>(dlsym(_handle, "tgTunnelIsRunning"));
@@ -243,7 +112,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        udpClose = reinterpret_cast<UdpCloseFunc>(dlsym(_handle, "tgTunnelUdpClose"));
 +        _loaded = isRunning && getLocalAddress && lookupHost && tcpConnect && tcpRead && tcpWrite && tcpClose && udpOpen && udpSendTo && udpRecvFrom && udpLocalAddress && udpClose;
 +        if (!_loaded) {
-+            __android_log_write(ANDROID_LOG_ERROR, kTag, "required tunnel socket symbols are missing");
++            TG_TUNNEL_LOG_E("required tunnel socket symbols are missing");
 +            dlclose(_handle);
 +            _handle = nullptr;
 +        }
@@ -273,33 +142,33 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    bool _loaded = false;
 +};
 +
-+std::string SocketHost(const rtc::SocketAddress &address) {
++std::string SocketHost(const webrtc::SocketAddress &address) {
 +    if (!address.hostname().empty()) {
 +        return address.hostname();
 +    }
 +    return address.ipaddr().ToString();
 +}
 +
-+bool ParseIPAddress(const std::string &value, rtc::IPAddress *address) {
++bool ParseIPAddress(const std::string &value, webrtc::IPAddress *address) {
 +    in_addr ipv4;
 +    if (inet_pton(AF_INET, value.c_str(), &ipv4) == 1) {
-+        *address = rtc::IPAddress(ipv4);
++        *address = webrtc::IPAddress(ipv4);
 +        return true;
 +    }
 +    in6_addr ipv6;
 +    if (inet_pton(AF_INET6, value.c_str(), &ipv6) == 1) {
-+        *address = rtc::IPAddress(ipv6);
++        *address = webrtc::IPAddress(ipv6);
 +        return true;
 +    }
 +    return false;
 +}
 +
-+rtc::SocketAddress SocketAddressFromHostPort(const std::string &host, int port) {
-+    rtc::IPAddress address;
++webrtc::SocketAddress SocketAddressFromHostPort(const std::string &host, int port) {
++    webrtc::IPAddress address;
 +    if (ParseIPAddress(host, &address)) {
-+        return rtc::SocketAddress(address, port);
++        return webrtc::SocketAddress(address, port);
 +    }
-+    return rtc::SocketAddress(host, port);
++    return webrtc::SocketAddress(host, port);
 +}
 +
 +void AppendLE32(std::vector<uint8_t> *bytes, uint32_t value) {
@@ -309,9 +178,9 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    bytes->push_back(static_cast<uint8_t>((value >> 24) & 0xff));
 +}
 +
-+std::vector<rtc::IPAddress> LookupTunnelIPs(const std::string &host, int family, int *error) {
++std::vector<webrtc::IPAddress> LookupTunnelIPs(const std::string &host, int family, int *error) {
 +    *error = 0;
-+    rtc::IPAddress literal;
++    webrtc::IPAddress literal;
 +    if (ParseIPAddress(host, &literal)) {
 +        if (family == AF_UNSPEC || literal.family() == family) {
 +            return { literal };
@@ -328,11 +197,11 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        *error = EHOSTUNREACH;
 +        return {};
 +    }
-+    std::vector<rtc::IPAddress> result;
++    std::vector<webrtc::IPAddress> result;
 +    std::stringstream stream(buffer);
 +    std::string item;
 +    while (std::getline(stream, item)) {
-+        rtc::IPAddress address;
++        webrtc::IPAddress address;
 +        if (ParseIPAddress(item, &address) && (family == AF_UNSPEC || address.family() == family)) {
 +            result.push_back(address);
 +        }
@@ -352,8 +221,8 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    if (size < 4) {
 +        return 0;
 +    }
-+    const uint16_t messageType = rtc::GetBE16(data);
-+    const uint16_t length = rtc::GetBE16(data + 2);
++    const uint16_t messageType = webrtc::GetBE16({data, 2});
++    const uint16_t length = webrtc::GetBE16({data + 2, 2});
 +    size_t expected = IsStunMessage(messageType) ? kStunHeaderSize + length : kTurnChannelDataHeaderSize + length;
 +    if (!IsStunMessage(messageType) && expected % 4 != 0) {
 +        *padding = 4 - (expected % 4);
@@ -361,9 +230,9 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    return expected;
 +}
 +
-+class TunnelAsyncPacketSocket : public rtc::AsyncPacketSocket {
++class TunnelAsyncPacketSocket : public webrtc::AsyncPacketSocket {
 +public:
-+    explicit TunnelAsyncPacketSocket(rtc::Thread *thread) :
++    explicit TunnelAsyncPacketSocket(webrtc::Thread *thread) :
 +    _thread(thread),
 +    _alive(std::make_shared<std::atomic<bool>>(true)) {
 +    }
@@ -372,22 +241,22 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        _alive->store(false);
 +    }
 +
-+    rtc::SocketAddress GetLocalAddress() const override {
++    webrtc::SocketAddress GetLocalAddress() const override {
 +        return _localAddress;
 +    }
 +
-+    rtc::SocketAddress GetRemoteAddress() const override {
++    webrtc::SocketAddress GetRemoteAddress() const override {
 +        return _remoteAddress;
 +    }
 +
-+    int GetOption(rtc::Socket::Option, int *value) override {
++    int GetOption(webrtc::Socket::Option, int *value) override {
 +        if (value != nullptr) {
 +            *value = 0;
 +        }
 +        return 0;
 +    }
 +
-+    int SetOption(rtc::Socket::Option, int) override {
++    int SetOption(webrtc::Socket::Option, int) override {
 +        return 0;
 +    }
 +
@@ -400,16 +269,16 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    }
 +
 +protected:
-+    void postPacket(std::vector<uint8_t> bytes, rtc::SocketAddress remoteAddress) {
++    void postPacket(std::vector<uint8_t> bytes, webrtc::SocketAddress remoteAddress) {
 +        auto alive = _alive;
 +        _thread->PostTask([alive, this, bytes = std::move(bytes), remoteAddress] {
 +            if (!alive->load()) {
 +                return;
 +            }
-+            NotifyPacketReceived(rtc::ReceivedPacket::CreateFromLegacy(
++            NotifyPacketReceived(webrtc::ReceivedIpPacket::CreateFromLegacy(
 +                reinterpret_cast<const char *>(bytes.data()),
 +                bytes.size(),
-+                rtc::TimeMicros(),
++                webrtc::TimeMicros(),
 +                remoteAddress));
 +        });
 +    }
@@ -420,8 +289,8 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +            if (!alive->load()) {
 +                return;
 +            }
-+            SignalConnect(this);
-+            SignalReadyToSend(this);
++            NotifyConnect(this);
++            NotifyReadyToSend(this);
 +        });
 +    }
 +
@@ -435,22 +304,22 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        });
 +    }
 +
-+    void signalSent(size_t size, const rtc::PacketOptions &options, bool connectionless) {
-+        rtc::SentPacket sentPacket(options.packet_id, rtc::TimeMillis(), options.info_signaled_after_sent);
-+        rtc::CopySocketInformationToPacketInfo(size, *this, connectionless, &sentPacket.info);
-+        SignalSentPacket(this, sentPacket);
++    void signalSent(size_t size, const webrtc::AsyncSocketPacketOptions &options) {
++        webrtc::SentPacketInfo sentPacket(options.packet_id, webrtc::TimeMillis(), options.info_signaled_after_sent);
++        webrtc::CopySocketInformationToPacketInfo(size, *this, &sentPacket.info);
++        NotifySentPacket(this, sentPacket);
 +    }
 +
-+    rtc::Thread *_thread = nullptr;
-+    rtc::SocketAddress _localAddress;
-+    rtc::SocketAddress _remoteAddress;
++    webrtc::Thread *_thread = nullptr;
++    webrtc::SocketAddress _localAddress;
++    webrtc::SocketAddress _remoteAddress;
 +    int _error = 0;
 +    std::shared_ptr<std::atomic<bool>> _alive;
 +};
 +
 +class TunnelUdpPacketSocket final : public TunnelAsyncPacketSocket {
 +public:
-+    TunnelUdpPacketSocket(rtc::Thread *thread, int64_t handle, rtc::SocketAddress localAddress) :
++    TunnelUdpPacketSocket(webrtc::Thread *thread, int64_t handle, webrtc::SocketAddress localAddress) :
 +    TunnelAsyncPacketSocket(thread),
 +    _handle(handle) {
 +        _localAddress = localAddress;
@@ -459,8 +328,8 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        });
 +        _thread->PostTask([alive = _alive, this] {
 +            if (alive->load()) {
-+                SignalAddressReady(this, _localAddress);
-+                SignalReadyToSend(this);
++                NotifyAddressReady(this, _localAddress);
++                NotifyReadyToSend(this);
 +            }
 +        });
 +    }
@@ -469,7 +338,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        Close();
 +    }
 +
-+    int Send(const void *data, size_t size, const rtc::PacketOptions &options) override {
++    int Send(const void *data, size_t size, const webrtc::AsyncSocketPacketOptions &options) override {
 +        if (_remoteAddress.IsNil()) {
 +            SetError(ENOTCONN);
 +            return -1;
@@ -477,7 +346,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        return SendTo(data, size, _remoteAddress, options);
 +    }
 +
-+    int SendTo(const void *data, size_t size, const rtc::SocketAddress &address, const rtc::PacketOptions &options) override {
++    int SendTo(const void *data, size_t size, const webrtc::SocketAddress &address, const webrtc::AsyncSocketPacketOptions &options) override {
 +        int64_t handle = _handle.load();
 +        if (handle == 0 || !TunnelBridge::Shared().load()) {
 +            SetError(ENETDOWN);
@@ -489,7 +358,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +            SetError(EIO);
 +            return -1;
 +        }
-+        signalSent(size, options, true);
++        signalSent(size, options);
 +        return sent;
 +    }
 +
@@ -535,9 +404,9 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    RawReflector,
 +};
 +
-+class TunnelTcpAsyncSocket final : public rtc::Socket {
++class TunnelTcpAsyncSocket final : public webrtc::Socket {
 +public:
-+    explicit TunnelTcpAsyncSocket(rtc::Thread *thread) :
++    explicit TunnelTcpAsyncSocket(webrtc::Thread *thread) :
 +    _thread(thread),
 +    _alive(std::make_shared<std::atomic<bool>>(true)) {
 +    }
@@ -547,18 +416,18 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        Close();
 +    }
 +
-+    rtc::SocketAddress GetLocalAddress() const override {
++    webrtc::SocketAddress GetLocalAddress() const override {
 +        std::lock_guard<std::mutex> lock(_mutex);
 +        return _localAddress;
 +    }
 +
-+    rtc::SocketAddress GetRemoteAddress() const override {
++    webrtc::SocketAddress GetRemoteAddress() const override {
 +        std::lock_guard<std::mutex> lock(_mutex);
 +        return _remoteAddress;
 +    }
 +
-+    int Bind(const rtc::SocketAddress &addr) override {
-+        if (GetState() != rtc::Socket::CS_CLOSED) {
++    int Bind(const webrtc::SocketAddress &addr) override {
++        if (GetState() != webrtc::Socket::CS_CLOSED) {
 +            SetError(EINVAL);
 +            return -1;
 +        }
@@ -567,8 +436,8 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        return 0;
 +    }
 +
-+    int Connect(const rtc::SocketAddress &addr) override {
-+        if (GetState() != rtc::Socket::CS_CLOSED) {
++    int Connect(const webrtc::SocketAddress &addr) override {
++        if (GetState() != webrtc::Socket::CS_CLOSED) {
 +            SetError(EALREADY);
 +            return -1;
 +        }
@@ -587,7 +456,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +            _remoteAddress = addr;
 +        }
 +        _handle.store(handle);
-+        _state.store(rtc::Socket::CS_CONNECTED);
++        _state.store(webrtc::Socket::CS_CONNECTED);
 +        _reader = std::thread([this] {
 +            readLoop();
 +        });
@@ -604,7 +473,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +            return -1;
 +        }
 +        int64_t handle = _handle.load();
-+        if (handle == 0 || GetState() != rtc::Socket::CS_CONNECTED || !TunnelBridge::Shared().load()) {
++        if (handle == 0 || GetState() != webrtc::Socket::CS_CONNECTED || !TunnelBridge::Shared().load()) {
 +            SetError(ENOTCONN);
 +            return -1;
 +        }
@@ -618,7 +487,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        return static_cast<int>(size);
 +    }
 +
-+    int SendTo(const void *data, size_t size, const rtc::SocketAddress &addr) override {
++    int SendTo(const void *data, size_t size, const webrtc::SocketAddress &addr) override {
 +        if (addr == GetRemoteAddress()) {
 +            return Send(data, size);
 +        }
@@ -632,7 +501,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        }
 +        std::lock_guard<std::mutex> lock(_mutex);
 +        if (_input.empty()) {
-+            if (_state.load() == rtc::Socket::CS_CLOSED) {
++            if (_state.load() == webrtc::Socket::CS_CLOSED) {
 +                _error.store(ENOTCONN);
 +                return 0;
 +            }
@@ -649,7 +518,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        return static_cast<int>(available);
 +    }
 +
-+    int RecvFrom(void *data, size_t size, rtc::SocketAddress *addr, int64_t *timestamp) override {
++    int RecvFrom(void *data, size_t size, webrtc::SocketAddress *addr, int64_t *timestamp) override {
 +        int read = Recv(data, size, timestamp);
 +        if (read >= 0 && addr != nullptr) {
 +            *addr = GetRemoteAddress();
@@ -662,7 +531,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        return -1;
 +    }
 +
-+    rtc::Socket *Accept(rtc::SocketAddress *) override {
++    webrtc::Socket *Accept(webrtc::SocketAddress *) override {
 +        SetError(EOPNOTSUPP);
 +        return nullptr;
 +    }
@@ -684,18 +553,18 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        _error.store(error);
 +    }
 +
-+    rtc::Socket::ConnState GetState() const override {
-+        return static_cast<rtc::Socket::ConnState>(_state.load());
++    webrtc::Socket::ConnState GetState() const override {
++        return static_cast<webrtc::Socket::ConnState>(_state.load());
 +    }
 +
-+    int GetOption(rtc::Socket::Option, int *value) override {
++    int GetOption(webrtc::Socket::Option, int *value) override {
 +        if (value != nullptr) {
 +            *value = 0;
 +        }
 +        return 0;
 +    }
 +
-+    int SetOption(rtc::Socket::Option, int) override {
++    int SetOption(webrtc::Socket::Option, int) override {
 +        return 0;
 +    }
 +
@@ -718,7 +587,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +
 +    void closeHandle(int error, bool notify) {
 +        int64_t handle = _handle.exchange(0);
-+        _state.store(rtc::Socket::CS_CLOSED);
++        _state.store(webrtc::Socket::CS_CLOSED);
 +        if (error != 0) {
 +            _error.store(error);
 +        }
@@ -732,65 +601,65 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +
 +    void postConnectAndWritable() {
 +        auto alive = _alive;
-+        rtc::Thread *thread = _thread;
++        webrtc::Thread *thread = _thread;
 +        thread->PostTask([alive, this] {
 +            if (!alive->load()) {
 +                return;
 +            }
-+            SignalConnectEvent(this);
-+            SignalWriteEvent(this);
++            NotifyConnectEvent(this);
++            NotifyWriteEvent(this);
 +        });
 +    }
 +
 +    void postWritable() {
 +        auto alive = _alive;
-+        rtc::Thread *thread = _thread;
++        webrtc::Thread *thread = _thread;
 +        thread->PostTask([alive, this] {
 +            if (!alive->load()) {
 +                return;
 +            }
-+            SignalWriteEvent(this);
++            NotifyWriteEvent(this);
 +        });
 +    }
 +
 +    void postRead() {
 +        auto alive = _alive;
-+        rtc::Thread *thread = _thread;
++        webrtc::Thread *thread = _thread;
 +        thread->PostTask([alive, this] {
 +            if (!alive->load()) {
 +                return;
 +            }
-+            SignalReadEvent(this);
++            NotifyReadEvent(this);
 +        });
 +    }
 +
 +    void postClose(int error) {
 +        auto alive = _alive;
-+        rtc::Thread *thread = _thread;
++        webrtc::Thread *thread = _thread;
 +        thread->PostTask([alive, this, error] {
 +            if (!alive->load()) {
 +                return;
 +            }
-+            SignalCloseEvent(this, error);
++            NotifyCloseEvent(this, error);
 +        });
 +    }
 +
-+    rtc::Thread *_thread = nullptr;
++    webrtc::Thread *_thread = nullptr;
 +    std::shared_ptr<std::atomic<bool>> _alive;
 +    std::atomic<int64_t> _handle{0};
-+    std::atomic<int> _state{rtc::Socket::CS_CLOSED};
++    std::atomic<int> _state{webrtc::Socket::CS_CLOSED};
 +    std::atomic<int> _error{0};
 +    std::atomic<bool> _closeNotified{false};
 +    mutable std::mutex _mutex;
-+    rtc::SocketAddress _localAddress;
-+    rtc::SocketAddress _remoteAddress;
++    webrtc::SocketAddress _localAddress;
++    webrtc::SocketAddress _remoteAddress;
 +    std::thread _reader;
 +    std::vector<uint8_t> _input;
 +};
 +
 +class TunnelTcpPacketSocket final : public TunnelAsyncPacketSocket {
 +public:
-+    TunnelTcpPacketSocket(rtc::Thread *thread, int64_t handle, rtc::SocketAddress localAddress, rtc::SocketAddress remoteAddress, TunnelTcpFraming framing) :
++    TunnelTcpPacketSocket(webrtc::Thread *thread, int64_t handle, webrtc::SocketAddress localAddress, webrtc::SocketAddress remoteAddress, TunnelTcpFraming framing) :
 +    TunnelAsyncPacketSocket(thread),
 +    _handle(handle),
 +    _framing(framing) {
@@ -806,7 +675,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        Close();
 +    }
 +
-+    int Send(const void *data, size_t size, const rtc::PacketOptions &options) override {
++    int Send(const void *data, size_t size, const webrtc::AsyncSocketPacketOptions &options) override {
 +        int64_t handle = _handle.load();
 +        if (handle == 0 || !TunnelBridge::Shared().load()) {
 +            SetError(ENETDOWN);
@@ -849,11 +718,11 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +            SetError(EIO);
 +            return -1;
 +        }
-+        signalSent(size, options, false);
++        signalSent(size, options);
 +        return static_cast<int>(size);
 +    }
 +
-+    int SendTo(const void *data, size_t size, const rtc::SocketAddress &address, const rtc::PacketOptions &options) override {
++    int SendTo(const void *data, size_t size, const webrtc::SocketAddress &address, const webrtc::AsyncSocketPacketOptions &options) override {
 +        if (address == _remoteAddress) {
 +            return Send(data, size, options);
 +        }
@@ -911,7 +780,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +                if (_input.size() - processed < sizeof(uint32_t)) {
 +                    break;
 +                }
-+                uint32_t packetLength = rtc::GetLE32(_input.data() + processed);
++                uint32_t packetLength = webrtc::GetLE32(std::span(_input).subspan(processed));
 +                if (packetLength > kMaxPacketSize) {
 +                    SetError(EMSGSIZE);
 +                    Close();
@@ -927,7 +796,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +                if (_input.size() - processed < kTcpPacketLengthSize) {
 +                    break;
 +                }
-+                uint16_t packetLength = rtc::GetBE16(_input.data() + processed);
++                uint16_t packetLength = webrtc::GetBE16(std::span(_input).subspan(processed));
 +                if (_input.size() - processed < kTcpPacketLengthSize + packetLength) {
 +                    break;
 +                }
@@ -950,7 +819,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +
 +class TunnelDnsResult final : public webrtc::AsyncDnsResolverResult {
 +public:
-+    bool GetResolvedAddress(int family, rtc::SocketAddress *addr) const override {
++    bool GetResolvedAddress(int family, webrtc::SocketAddress *addr) const override {
 +        if (_error != 0 || _addresses.empty() || addr == nullptr) {
 +            return false;
 +        }
@@ -968,24 +837,24 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        return _error;
 +    }
 +
-+    void setAddress(const rtc::SocketAddress &addr) {
++    void setAddress(const webrtc::SocketAddress &addr) {
 +        _addr = addr;
 +    }
 +
-+    void setResult(std::vector<rtc::IPAddress> addresses, int error) {
++    void setResult(std::vector<webrtc::IPAddress> addresses, int error) {
 +        _addresses = std::move(addresses);
 +        _error = error;
 +    }
 +
 +private:
-+    rtc::SocketAddress _addr;
-+    std::vector<rtc::IPAddress> _addresses;
++    webrtc::SocketAddress _addr;
++    std::vector<webrtc::IPAddress> _addresses;
 +    int _error = 0;
 +};
 +
 +class TunnelAsyncDnsResolver final : public webrtc::AsyncDnsResolverInterface {
 +public:
-+    explicit TunnelAsyncDnsResolver(rtc::Thread *thread) :
++    explicit TunnelAsyncDnsResolver(webrtc::Thread *thread) :
 +    _thread(thread),
 +    _alive(std::make_shared<std::atomic<bool>>(true)) {
 +    }
@@ -994,18 +863,18 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        _alive->store(false);
 +    }
 +
-+    void Start(const rtc::SocketAddress &addr, absl::AnyInvocable<void()> callback) override {
++    void Start(const webrtc::SocketAddress &addr, absl::AnyInvocable<void()> callback) override {
 +        Start(addr, addr.family(), std::move(callback));
 +    }
 +
-+    void Start(const rtc::SocketAddress &addr, int family, absl::AnyInvocable<void()> callback) override {
++    void Start(const webrtc::SocketAddress &addr, int family, absl::AnyInvocable<void()> callback) override {
 +        _result.setAddress(addr);
 +        const std::string host = SocketHost(addr);
 +        auto alive = _alive;
-+        rtc::Thread *thread = _thread;
++        webrtc::Thread *thread = _thread;
 +        std::thread([alive, thread, this, host, family, callback = std::move(callback)]() mutable {
 +            int error = 0;
-+            std::vector<rtc::IPAddress> addresses = LookupTunnelIPs(host, family, &error);
++            std::vector<webrtc::IPAddress> addresses = LookupTunnelIPs(host, family, &error);
 +            thread->PostTask([alive, this, addresses = std::move(addresses), error, callback = std::move(callback)]() mutable {
 +                if (!alive->load()) {
 +                    return;
@@ -1021,19 +890,19 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    }
 +
 +private:
-+    rtc::Thread *_thread = nullptr;
++    webrtc::Thread *_thread = nullptr;
 +    std::shared_ptr<std::atomic<bool>> _alive;
 +    TunnelDnsResult _result;
 +};
 +
 +class TunnelAsyncDnsResolverFactory final : public webrtc::AsyncDnsResolverFactoryInterface {
 +public:
-+    explicit TunnelAsyncDnsResolverFactory(rtc::Thread *thread) :
++    explicit TunnelAsyncDnsResolverFactory(webrtc::Thread *thread) :
 +    _thread(thread) {
 +    }
 +
 +    std::unique_ptr<webrtc::AsyncDnsResolverInterface> CreateAndResolve(
-+        const rtc::SocketAddress &addr,
++        const webrtc::SocketAddress &addr,
 +        absl::AnyInvocable<void()> callback) override {
 +        auto resolver = Create();
 +        resolver->Start(addr, std::move(callback));
@@ -1041,7 +910,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    }
 +
 +    std::unique_ptr<webrtc::AsyncDnsResolverInterface> CreateAndResolve(
-+        const rtc::SocketAddress &addr,
++        const webrtc::SocketAddress &addr,
 +        int family,
 +        absl::AnyInvocable<void()> callback) override {
 +        auto resolver = Create();
@@ -1054,65 +923,69 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    }
 +
 +private:
-+    rtc::Thread *_thread = nullptr;
++    webrtc::Thread *_thread = nullptr;
 +};
 +
-+class TunnelPacketSocketFactory final : public rtc::PacketSocketFactory {
++class TunnelPacketSocketFactory final : public webrtc::PacketSocketFactory {
 +public:
-+    explicit TunnelPacketSocketFactory(rtc::Thread *thread) :
++    explicit TunnelPacketSocketFactory(webrtc::Thread *thread) :
 +    _thread(thread) {
 +    }
 +
-+    rtc::AsyncPacketSocket *CreateUdpSocket(const rtc::SocketAddress &address, uint16_t, uint16_t) override {
++    std::unique_ptr<webrtc::AsyncPacketSocket> CreateUdpSocket(const webrtc::Environment &env, const webrtc::SocketAddress &address, uint16_t, uint16_t) override {
 +        if (!TunnelBridge::Shared().running()) {
-+            RTC_LOG(LS_ERROR) << "Tunnel UDP socket requested while tunnel is not running";
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel UDP socket requested while tunnel is not running";
 +            return nullptr;
 +        }
 +        const std::string host = SocketHost(address);
 +        int64_t handle = TunnelBridge::Shared().udpOpen(host.c_str(), address.port());
 +        if (handle <= 0) {
-+            RTC_LOG(LS_ERROR) << "Tunnel UDP open failed for " << address.ToSensitiveString();
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel UDP open failed for " << address.ToSensitiveString();
 +            return nullptr;
 +        }
 +        char localHost[128] = {0};
 +        int localPort = 0;
 +        if (TunnelBridge::Shared().udpLocalAddress(handle, localHost, sizeof(localHost), &localPort) < 0) {
 +            TunnelBridge::Shared().udpClose(handle);
-+            RTC_LOG(LS_ERROR) << "Tunnel UDP local address lookup failed";
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel UDP local address lookup failed";
 +            return nullptr;
 +        }
-+        RTC_LOG(LS_INFO) << "Tunnel UDP socket opened for " << address.ToSensitiveString();
-+        return new TunnelUdpPacketSocket(_thread, handle, SocketAddressFromHostPort(localHost, localPort));
++        TG_TUNNEL_LOG_STREAM(ANDROID_LOG_INFO) << "Tunnel UDP socket opened for " << address.ToSensitiveString();
++        return std::make_unique<TunnelUdpPacketSocket>(_thread, handle, SocketAddressFromHostPort(localHost, localPort));
 +    }
 +
-+    rtc::AsyncListenSocket *CreateServerTcpSocket(const rtc::SocketAddress &, uint16_t, uint16_t, int) override {
++    std::unique_ptr<webrtc::AsyncPacketSocket> CreateClientUdpSocket(const webrtc::Environment &, const webrtc::SocketAddress &, const webrtc::SocketAddress &, uint16_t, uint16_t, const webrtc::PacketSocketTcpOptions &) override {
 +        return nullptr;
 +    }
 +
-+    rtc::AsyncPacketSocket *CreateClientTcpSocket(const rtc::SocketAddress &localAddress, const rtc::SocketAddress &remoteAddress, const rtc::ProxyInfo &, const std::string &, const rtc::PacketSocketTcpOptions &tcpOptions) override {
++    std::unique_ptr<webrtc::AsyncListenSocket> CreateServerTcpSocket(const webrtc::Environment &env, const webrtc::SocketAddress &, uint16_t, uint16_t, int) override {
++        return nullptr;
++    }
++
++    std::unique_ptr<webrtc::AsyncPacketSocket> CreateClientTcpSocket(const webrtc::Environment &env, const webrtc::SocketAddress &localAddress, const webrtc::SocketAddress &remoteAddress, const webrtc::PacketSocketTcpOptions &tcpOptions) override {
 +        if (!TunnelBridge::Shared().running()) {
-+            RTC_LOG(LS_ERROR) << "Tunnel TCP socket requested while tunnel is not running";
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel TCP socket requested while tunnel is not running";
 +            return nullptr;
 +        }
-+        const int tlsOptions = tcpOptions.opts & (rtc::PacketSocketFactory::OPT_TLS | rtc::PacketSocketFactory::OPT_TLS_FAKE | rtc::PacketSocketFactory::OPT_TLS_INSECURE);
++        const int tlsOptions = tcpOptions.opts & (webrtc::PacketSocketFactory::OPT_TLS | webrtc::PacketSocketFactory::OPT_TLS_FAKE | webrtc::PacketSocketFactory::OPT_TLS_INSECURE);
 +        RTC_DCHECK((tlsOptions & (tlsOptions - 1)) == 0);
 +        const bool rawReflector = (tcpOptions.opts & kTunnelTcpRawReflectorOption) != 0;
 +        if (!rawReflector) {
-+            return CreateWebRtcTcpSocket(localAddress, remoteAddress, tcpOptions, tlsOptions);
++            return CreateWebRtcTcpSocket(env, localAddress, remoteAddress, tcpOptions, tlsOptions);
 +        }
 +        if (tlsOptions != 0) {
-+            RTC_LOG(LS_ERROR) << "Tunnel raw reflector TCP does not support TLS wrapping; failing closed";
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel raw reflector TCP does not support TLS wrapping; failing closed";
 +            return nullptr;
 +        }
 +        const std::string host = SocketHost(remoteAddress);
 +        int64_t handle = TunnelBridge::Shared().tcpConnect(host.c_str(), remoteAddress.port());
 +        if (handle <= 0) {
-+            RTC_LOG(LS_ERROR) << "Tunnel TCP connect failed for " << remoteAddress.ToSensitiveString();
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel TCP connect failed for " << remoteAddress.ToSensitiveString();
 +            return nullptr;
 +        }
 +        TunnelTcpFraming framing = TunnelTcpFraming::RawReflector;
-+        RTC_LOG(LS_INFO) << "Tunnel TCP socket opened for " << remoteAddress.ToSensitiveString() << " framing=" << static_cast<int>(framing);
-+        return new TunnelTcpPacketSocket(_thread, handle, localAddress, remoteAddress, framing);
++        TG_TUNNEL_LOG_STREAM(ANDROID_LOG_INFO) << "Tunnel TCP socket opened for " << remoteAddress.ToSensitiveString() << " framing=" << static_cast<int>(framing);
++        return std::make_unique<TunnelTcpPacketSocket>(_thread, handle, localAddress, remoteAddress, framing);
 +    }
 +
 +    std::unique_ptr<webrtc::AsyncDnsResolverInterface> CreateAsyncDnsResolver() override {
@@ -1120,24 +993,24 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    }
 +
 +private:
-+    rtc::AsyncPacketSocket *CreateWebRtcTcpSocket(const rtc::SocketAddress &localAddress, const rtc::SocketAddress &remoteAddress, const rtc::PacketSocketTcpOptions &tcpOptions, int tlsOptions) {
-+        rtc::Socket *socket = new TunnelTcpAsyncSocket(_thread);
++    std::unique_ptr<webrtc::AsyncPacketSocket> CreateWebRtcTcpSocket(const webrtc::Environment &env, const webrtc::SocketAddress &localAddress, const webrtc::SocketAddress &remoteAddress, const webrtc::PacketSocketTcpOptions &tcpOptions, int tlsOptions) {
++        webrtc::Socket *socket = new TunnelTcpAsyncSocket(_thread);
 +        if (socket->Bind(localAddress) < 0) {
-+            RTC_LOG(LS_ERROR) << "Tunnel TCP bind failed with error " << socket->GetError();
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel TCP bind failed with error " << socket->GetError();
 +            delete socket;
 +            return nullptr;
 +        }
-+        if (socket->SetOption(rtc::Socket::OPT_NODELAY, 1) != 0) {
-+            RTC_LOG(LS_WARNING) << "Tunnel TCP_NODELAY option ignored with error " << socket->GetError();
++        if (socket->SetOption(webrtc::Socket::OPT_NODELAY, 1) != 0) {
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_WARN) << "Tunnel TCP_NODELAY option ignored with error " << socket->GetError();
 +        }
-+        if ((tlsOptions & rtc::PacketSocketFactory::OPT_TLS) != 0 || (tlsOptions & rtc::PacketSocketFactory::OPT_TLS_INSECURE) != 0) {
-+            rtc::SSLAdapter *sslAdapter = rtc::SSLAdapter::Create(socket);
++        if ((tlsOptions & webrtc::PacketSocketFactory::OPT_TLS) != 0 || (tlsOptions & webrtc::PacketSocketFactory::OPT_TLS_INSECURE) != 0) {
++            webrtc::SSLAdapter *sslAdapter = webrtc::SSLAdapter::Create(socket);
 +            if (sslAdapter == nullptr) {
-+                RTC_LOG(LS_ERROR) << "Tunnel TCP SSLAdapter creation failed";
++                TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel TCP SSLAdapter creation failed";
 +                delete socket;
 +                return nullptr;
 +            }
-+            if ((tlsOptions & rtc::PacketSocketFactory::OPT_TLS_INSECURE) != 0) {
++            if ((tlsOptions & webrtc::PacketSocketFactory::OPT_TLS_INSECURE) != 0) {
 +                sslAdapter->SetIgnoreBadCert(true);
 +            }
 +            sslAdapter->SetAlpnProtocols(tcpOptions.tls_alpn_protocols);
@@ -1145,30 +1018,30 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +            sslAdapter->SetCertVerifier(tcpOptions.tls_cert_verifier);
 +            socket = sslAdapter;
 +            if (sslAdapter->StartSSL(remoteAddress.hostname().c_str()) != 0) {
-+                RTC_LOG(LS_ERROR) << "Tunnel TCP StartSSL failed for " << remoteAddress.ToSensitiveString();
++                TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel TCP StartSSL failed for " << remoteAddress.ToSensitiveString();
 +                delete sslAdapter;
 +                return nullptr;
 +            }
-+        } else if ((tlsOptions & rtc::PacketSocketFactory::OPT_TLS_FAKE) != 0) {
-+            socket = new rtc::AsyncSSLSocket(socket);
++        } else if ((tlsOptions & webrtc::PacketSocketFactory::OPT_TLS_FAKE) != 0) {
++            socket = new webrtc::AsyncSSLSocket(socket);
 +        }
 +        if (socket->Connect(remoteAddress) < 0) {
-+            RTC_LOG(LS_ERROR) << "Tunnel TCP connect failed for " << remoteAddress.ToSensitiveString() << " error=" << socket->GetError();
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_ERROR) << "Tunnel TCP connect failed for " << remoteAddress.ToSensitiveString() << " error=" << socket->GetError();
 +            delete socket;
 +            return nullptr;
 +        }
-+        if ((tcpOptions.opts & rtc::PacketSocketFactory::OPT_STUN) != 0) {
-+            RTC_LOG(LS_INFO) << "Tunnel TCP STUN/TURN socket opened for " << remoteAddress.ToSensitiveString() << " tls=" << tlsOptions;
-+            return new cricket::AsyncStunTCPSocket(socket);
++        if ((tcpOptions.opts & webrtc::PacketSocketFactory::OPT_STUN) != 0) {
++            TG_TUNNEL_LOG_STREAM(ANDROID_LOG_INFO) << "Tunnel TCP STUN/TURN socket opened for " << remoteAddress.ToSensitiveString() << " tls=" << tlsOptions;
++            return std::make_unique<webrtc::AsyncStunTCPSocket>(env, std::unique_ptr<webrtc::Socket>(socket));
 +        }
-+        RTC_LOG(LS_INFO) << "Tunnel TCP packet socket opened for " << remoteAddress.ToSensitiveString() << " tls=" << tlsOptions;
-+        return new rtc::AsyncTCPSocket(socket);
++        TG_TUNNEL_LOG_STREAM(ANDROID_LOG_INFO) << "Tunnel TCP packet socket opened for " << remoteAddress.ToSensitiveString() << " tls=" << tlsOptions;
++        return std::make_unique<webrtc::AsyncTCPSocket>(env, std::unique_ptr<webrtc::Socket>(socket));
 +    }
 +
-+    rtc::Thread *_thread = nullptr;
++    webrtc::Thread *_thread = nullptr;
 +};
 +
-+class TunnelNetworkManager final : public rtc::NetworkManager {
++class TunnelNetworkManager final : public webrtc::NetworkManager {
 +public:
 +    TunnelNetworkManager() {
 +        reloadNetworks();
@@ -1176,14 +1049,14 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +
 +    void StartUpdating() override {
 +        reloadNetworks();
-+        SignalNetworksChanged();
++        NotifyNetworksChanged();
 +    }
 +
 +    void StopUpdating() override {
 +    }
 +
-+    std::vector<const rtc::Network *> GetNetworks() const override {
-+        std::vector<const rtc::Network *> result;
++    std::vector<const webrtc::Network *> GetNetworks() const override {
++        std::vector<const webrtc::Network *> result;
 +        for (const auto &network : _networks) {
 +            result.push_back(network.get());
 +        }
@@ -1194,13 +1067,13 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        return ENUMERATION_ALLOWED;
 +    }
 +
-+    std::vector<const rtc::Network *> GetAnyAddressNetworks() override {
++    std::vector<const webrtc::Network *> GetAnyAddressNetworks() override {
 +        return GetNetworks();
 +    }
 +
-+    bool GetDefaultLocalAddress(int family, rtc::IPAddress *ipaddr) const override {
++    bool GetDefaultLocalAddress(int family, webrtc::IPAddress *ipaddr) const override {
 +        for (const auto &network : _networks) {
-+            rtc::IPAddress ip = network->GetBestIP();
++            webrtc::IPAddress ip = network->GetBestIP();
 +            if (ip.family() == family) {
 +                *ipaddr = ip;
 +                return true;
@@ -1228,16 +1101,16 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +            if (family < 0) {
 +                continue;
 +            }
-+            rtc::IPAddress ip;
++            webrtc::IPAddress ip;
 +            if (!ParseIPAddress(host, &ip)) {
 +                continue;
 +            }
-+            auto network = std::make_unique<rtc::Network>(
++            auto network = std::make_unique<webrtc::Network>(
 +                "telegram-tunnel" + std::to_string(i),
 +                "Telegram tunnel",
 +                ip,
 +                family == 4 ? 32 : 128,
-+                rtc::ADAPTER_TYPE_VPN);
++                webrtc::ADAPTER_TYPE_VPN);
 +            network->AddIP(ip);
 +            network->set_default_local_address_provider(this);
 +            network->set_mdns_responder_provider(this);
@@ -1245,7 +1118,7 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +        }
 +    }
 +
-+    std::vector<std::unique_ptr<rtc::Network>> _networks;
++    std::vector<std::unique_ptr<webrtc::Network>> _networks;
 +};
 +
 +} // namespace
@@ -1254,26 +1127,26 @@ index 0000000000000000000000000000000000000000..53df753eb96d5a5d40499d12cec9d247
 +    return proxy != nullptr && proxy->protocol == Proxy::Protocol::Tunnel;
 +}
 +
-+bool IsTunnelProxy(const absl::optional<Proxy> &proxy) {
++bool IsTunnelProxy(const std::optional<Proxy> &proxy) {
 +    return proxy.has_value() && proxy->protocol == Proxy::Protocol::Tunnel;
 +}
 +
-+std::unique_ptr<rtc::PacketSocketFactory> CreateTunnelPacketSocketFactory(rtc::Thread *thread) {
++std::unique_ptr<webrtc::PacketSocketFactory> CreateTunnelPacketSocketFactory(webrtc::Thread *thread) {
 +    return std::make_unique<TunnelPacketSocketFactory>(thread);
 +}
 +
-+std::unique_ptr<rtc::NetworkManager> CreateTunnelNetworkManager() {
++std::unique_ptr<webrtc::NetworkManager> CreateTunnelNetworkManager() {
 +    return std::make_unique<TunnelNetworkManager>();
 +}
 +
-+std::unique_ptr<webrtc::AsyncDnsResolverFactoryInterface> CreateTunnelAsyncDnsResolverFactory(rtc::Thread *thread) {
++std::unique_ptr<webrtc::AsyncDnsResolverFactoryInterface> CreateTunnelAsyncDnsResolverFactory(webrtc::Thread *thread) {
 +    return std::make_unique<TunnelAsyncDnsResolverFactory>(thread);
 +}
 +
 +} // namespace tgcalls
 diff --git a/tgcalls/TunnelPacketSocketFactory.h b/tgcalls/TunnelPacketSocketFactory.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..fd0f485d34ba0e126d02f71ec3b08d7d2053af9a
+index 0000000..0885e93
 --- /dev/null
 +++ b/tgcalls/TunnelPacketSocketFactory.h
 @@ -0,0 +1,27 @@
@@ -1285,7 +1158,7 @@ index 0000000000000000000000000000000000000000..fd0f485d34ba0e126d02f71ec3b08d7d
 +#include "rtc_base/thread.h"
 +#include "Instance.h"
 +
-+#include "absl/types/optional.h"
++#include <optional>
 +
 +#include <memory>
 +#include <vector>
@@ -1295,843 +1168,513 @@ index 0000000000000000000000000000000000000000..fd0f485d34ba0e126d02f71ec3b08d7d
 +constexpr int kTunnelTcpRawReflectorOption = 0x40000000;
 +
 +bool IsTunnelProxy(const Proxy *proxy);
-+bool IsTunnelProxy(const absl::optional<Proxy> &proxy);
++bool IsTunnelProxy(const std::optional<Proxy> &proxy);
 +
-+std::unique_ptr<rtc::PacketSocketFactory> CreateTunnelPacketSocketFactory(rtc::Thread *thread);
-+std::unique_ptr<rtc::NetworkManager> CreateTunnelNetworkManager();
-+std::unique_ptr<webrtc::AsyncDnsResolverFactoryInterface> CreateTunnelAsyncDnsResolverFactory(rtc::Thread *thread);
++std::unique_ptr<webrtc::PacketSocketFactory> CreateTunnelPacketSocketFactory(webrtc::Thread *thread);
++std::unique_ptr<webrtc::NetworkManager> CreateTunnelNetworkManager();
++std::unique_ptr<webrtc::AsyncDnsResolverFactoryInterface> CreateTunnelAsyncDnsResolverFactory(webrtc::Thread *thread);
 +
 +} // namespace tgcalls
 +
 +#endif
 diff --git a/tgcalls/group/GroupInstanceCustomImpl.cpp b/tgcalls/group/GroupInstanceCustomImpl.cpp
-index ae534d19a5de93b5aeb822f7d7a463b8439c2921..a641a8eb993a7d0c9dd6c8144a683c152ddca657 100644
+index f179ff7..bb2fe99 100644
 --- a/tgcalls/group/GroupInstanceCustomImpl.cpp
 +++ b/tgcalls/group/GroupInstanceCustomImpl.cpp
-@@ -1337,6 +1337,7 @@ public:
-     _requestCurrentTime(descriptor.requestCurrentTime),
-     _requestAudioBroadcastPart(descriptor.requestAudioBroadcastPart),
-     _requestVideoBroadcastPart(descriptor.requestVideoBroadcastPart),
-+    _proxy(std::move(descriptor.proxy)),
+@@ -1,3 +1,4 @@
++#include "TunnelPacketSocketFactory.h"
+ #include "GroupInstanceCustomImpl.h"
+ 
+ #include <memory>
+@@ -1058,6 +1059,7 @@ public:
+     _onCaptureFrame(std::move(descriptor.onCaptureFrame)),
+     _requestMediaChannelDescriptions(descriptor.requestMediaChannelDescriptions),
+     _dataChannelMessageReceived(descriptor.dataChannelMessageReceived),
++    _useTunnel(IsTunnelProxy(descriptor.proxy.get())),
      _videoCapture(descriptor.videoCapture),
      _videoCaptureSink(new VideoSinkImpl("VideoCapture")),
      _getVideoSource(descriptor.getVideoSource),
-@@ -1429,7 +1430,11 @@ public:
+@@ -1171,9 +1173,9 @@ public:
  
          bool takeAudioLevelFromNetwork = _e2eEncryptDecrypt == nullptr;
  
--        _networkManager.reset(new ThreadLocalObject<GroupNetworkManager>(_threads->getNetworkThread(), [weak, threads = _threads, takeAudioLevelFromNetwork] () mutable {
-+        std::unique_ptr<Proxy> proxy;
-+        if (_proxy) {
-+            proxy = std::make_unique<Proxy>(*_proxy);
-+        }
-+        _networkManager.reset(new ThreadLocalObject<GroupNetworkManager>(_threads->getNetworkThread(), [weak, threads = _threads, takeAudioLevelFromNetwork, proxy = std::move(proxy)] () mutable {
+-        _networkManager.reset(new ThreadLocalObject<GroupNetworkManager>(_threads->getNetworkThread(), [weak, threads = _threads, takeAudioLevelFromNetwork, env = _webrtcEnvironment] () mutable {
++        _networkManager.reset(new ThreadLocalObject<GroupNetworkManager>(_threads->getNetworkThread(), [weak, threads = _threads, takeAudioLevelFromNetwork, env = _webrtcEnvironment, useTunnel = _useTunnel] () mutable {
              return std::make_shared<GroupNetworkManager>(
-                 fieldTrialsBasedConfig,
+-                env,
++                env, useTunnel,
                  [=](const GroupNetworkManager::State &state) {
-@@ -1479,7 +1484,7 @@ public:
-                             strong->updateSsrcActivity(ssrc);
-                         }
-                     });
--                }, threads);
-+                }, std::move(proxy), threads);
-         }));
- 
-     #if USE_RNNOISE
-@@ -2843,7 +2848,7 @@ public:
-             _connectionMode = connectionMode;
-             _isUnifiedBroadcast = isUnifiedBroadcast;
-             onConnectionModeUpdated(previousMode, keepBroadcastIfWasEnabled);
--            
-+
-             GroupNetworkState effectiveNetworkState = _effectiveNetworkState;
-             effectiveNetworkState.connectionMode = _connectionMode;
- 
-@@ -3670,6 +3675,7 @@ private:
-     std::function<std::shared_ptr<BroadcastPartTask>(std::function<void(int64_t)>)> _requestCurrentTime;
-     std::function<std::shared_ptr<BroadcastPartTask>(int64_t, int64_t, std::function<void(BroadcastPart &&)>)> _requestAudioBroadcastPart;
-     std::function<std::shared_ptr<BroadcastPartTask>(int64_t, int64_t, int32_t, VideoChannelDescription::Quality, std::function<void(BroadcastPart &&)>)> _requestVideoBroadcastPart;
-+    std::unique_ptr<Proxy> _proxy;
+                     threads->getMediaThread()->PostTask([=] {
+                         const auto strong = weak.lock();
+@@ -3535,6 +3537,7 @@ private:
+     std::function<void(const int16_t *, size_t, size_t, uint32_t)> _onCaptureFrame;
+     std::function<std::shared_ptr<RequestMediaChannelDescriptionTask>(std::vector<uint32_t> const &, std::function<void(std::vector<MediaChannelDescription> &&)>)> _requestMediaChannelDescriptions;
+     std::function<void(std::string const &)> _dataChannelMessageReceived;
++    bool _useTunnel;
      std::shared_ptr<VideoCaptureInterface> _videoCapture;
      std::shared_ptr<VideoSinkImpl> _videoCaptureSink;
      std::function<webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>()> _getVideoSource;
 diff --git a/tgcalls/group/GroupInstanceImpl.h b/tgcalls/group/GroupInstanceImpl.h
-index 962f192bfbba37e333f572f9ca5fdd1260399940..0e4f12bc02858f0485c84ca9cfc22f686f80ad68 100644
+index f1396ec..1b1e983 100644
 --- a/tgcalls/group/GroupInstanceImpl.h
 +++ b/tgcalls/group/GroupInstanceImpl.h
-@@ -170,6 +170,7 @@ struct GroupInstanceDescriptor {
+@@ -146,6 +146,7 @@ struct GroupInstanceDescriptor {
      bool disableIncomingChannels{false};
      std::function<webrtc::scoped_refptr<webrtc::AudioDeviceModule>(webrtc::TaskQueueFactory*)> createAudioDeviceModule;
      std::function<webrtc::scoped_refptr<WrappedAudioDeviceModule>(webrtc::TaskQueueFactory*)> createWrappedAudioDeviceModule;
 +    std::unique_ptr<Proxy> proxy;
      std::shared_ptr<VideoCaptureInterface> videoCapture; // deprecated
      std::function<webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface>()> getVideoSource;
-     std::function<std::shared_ptr<BroadcastPartTask>(std::function<void(int64_t)>)> requestCurrentTime;
+     int outgoingAudioBitrateKbit{32};
+diff --git a/tgcalls/group/GroupInstanceReferenceImpl.cpp b/tgcalls/group/GroupInstanceReferenceImpl.cpp
+index 9f44933..4f695df 100644
+--- a/tgcalls/group/GroupInstanceReferenceImpl.cpp
++++ b/tgcalls/group/GroupInstanceReferenceImpl.cpp
+@@ -1,3 +1,4 @@
++#include "TunnelPacketSocketFactory.h"
+ #include "group/GroupInstanceReferenceImpl.h"
+ 
+ #include "group/GroupAv1Decision.h"
+@@ -546,6 +547,7 @@ private:
+ public:
+     GroupInstanceReferenceInternal(GroupInstanceDescriptor &&descriptor, std::shared_ptr<Threads> threads)
+         : _threads(std::move(threads))
++        , _useTunnel(IsTunnelProxy(descriptor.proxy.get()))
+         , _networkStateUpdated(std::move(descriptor.networkStateUpdated))
+         , _audioLevelsUpdated(std::move(descriptor.audioLevelsUpdated))
+         , _createAudioDeviceModule(std::move(descriptor.createAudioDeviceModule))
+@@ -895,8 +897,14 @@ public:
+         }
+ 
+         _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
+-        _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
+-        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(), _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
++        if (_useTunnel) {
++            _socketFactory = CreateTunnelPacketSocketFactory(_threads->getNetworkThread());
++            _networkManager = CreateTunnelNetworkManager();
++            pcDeps.async_dns_resolver_factory = CreateTunnelAsyncDnsResolverFactory(_threads->getNetworkThread());
++        } else {
++            _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
++            _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(), _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
++        }
+         pcDeps.allocator = std::make_unique<webrtc::BasicPortAllocator>(webrtc::CreateEnvironment(), _networkManager.get(), _socketFactory.get());
+ 
+         auto pcOrError = _peerConnectionFactory->CreatePeerConnectionOrError(config, std::move(pcDeps));
+@@ -2997,6 +3005,7 @@ private:
+     };
+ 
+     std::shared_ptr<Threads> _threads;
++    bool _useTunnel;
+ 
+     // Callbacks from descriptor.
+     std::function<void(GroupNetworkState)> _networkStateUpdated;
+@@ -3075,8 +3084,8 @@ private:
+     webrtc::scoped_refptr<WrappedAudioDeviceModule> _audioDeviceModule;
+ 
+     std::unique_ptr<webrtc::NetworkMonitorFactory> _networkMonitorFactory;
+-    std::unique_ptr<webrtc::BasicPacketSocketFactory> _socketFactory;
+-    std::unique_ptr<webrtc::BasicNetworkManager> _networkManager;
++    std::unique_ptr<webrtc::PacketSocketFactory> _socketFactory;
++    std::unique_ptr<webrtc::NetworkManager> _networkManager;
+ 
+     // Audio.
+     webrtc::scoped_refptr<webrtc::AudioTrackInterface> _outgoingAudioTrack;
 diff --git a/tgcalls/group/GroupNetworkManager.cpp b/tgcalls/group/GroupNetworkManager.cpp
-index e8376b76905900249efd004ff39784927cb4c96c..9f0c3e4b8f641b2ccceaa8959821921fe306bf9c 100644
+index f405abd..50e5001 100644
 --- a/tgcalls/group/GroupNetworkManager.cpp
 +++ b/tgcalls/group/GroupNetworkManager.cpp
-@@ -1,4 +1,5 @@
- #include "group/GroupNetworkManager.h"
+@@ -1,3 +1,4 @@
 +#include "TunnelPacketSocketFactory.h"
+ #include "group/GroupNetworkManager.h"
  
  #include "p2p/base/basic_packet_socket_factory.h"
- #include "p2p/client/basic_port_allocator.h"
-@@ -24,6 +25,43 @@
+@@ -330,7 +331,7 @@ webrtc::CryptoOptions GroupNetworkManager::getDefaulCryptoOptions() {
+ }
  
- namespace tgcalls {
- 
-+class TgCallsCryptStringImpl : public rtc::CryptStringImpl {
-+public:
-+    explicit TgCallsCryptStringImpl(std::string const &value) :
-+    _value(value) {
-+    }
-+
-+    virtual ~TgCallsCryptStringImpl() override {
-+    }
-+
-+    virtual size_t GetLength() const override {
-+        return _value.size();
-+    }
-+
-+    virtual void CopyTo(char* dest, bool nullterminate) const override {
-+        memcpy(dest, _value.data(), _value.size());
-+        if (nullterminate) {
-+            dest[_value.size()] = 0;
-+        }
-+    }
-+
-+    virtual std::string UrlEncode() const override {
-+        return _value;
-+    }
-+
-+    virtual CryptStringImpl* Copy() const override {
-+        return new TgCallsCryptStringImpl(_value);
-+    }
-+
-+    virtual void CopyRawTo(std::vector<unsigned char>* dest) const override {
-+        dest->resize(_value.size());
-+        memcpy(dest->data(), _value.data(), _value.size());
-+    }
-+
-+private:
-+    std::string _value;
-+};
-+
- enum {
-     kRtcpExpectedVersion = 2,
-     kRtcpMinHeaderLength = 4,
-@@ -335,6 +373,7 @@ GroupNetworkManager::GroupNetworkManager(
-     std::function<void(uint32_t, uint8_t, bool)> audioActivityUpdated,
-     bool zeroAudioLevel,
-     std::function<void(uint32_t)> anyActivityUpdated,
-+    std::unique_ptr<Proxy> proxy,
-     std::shared_ptr<Threads> threads) :
- _threads(std::move(threads)),
- _stateUpdated(std::move(stateUpdated)),
-@@ -343,7 +382,8 @@ _dataChannelStateUpdated(dataChannelStateUpdated),
- _dataChannelMessageReceived(dataChannelMessageReceived),
- _audioActivityUpdated(audioActivityUpdated),
- _zeroAudioLevel(zeroAudioLevel),
--_anyActivityUpdated(anyActivityUpdated) {
-+_anyActivityUpdated(anyActivityUpdated),
-+_proxy(std::move(proxy)) {
-     assert(_threads->getNetworkThread()->IsCurrent());
- 
-     _localIceParameters = PeerIceParameters(rtc::CreateRandomString(cricket::ICE_UFRAG_LENGTH), rtc::CreateRandomString(cricket::ICE_PWD_LENGTH), false);
-@@ -352,9 +392,19 @@ _anyActivityUpdated(anyActivityUpdated) {
+ GroupNetworkManager::GroupNetworkManager(
+-    const webrtc::Environment &env,
++    const webrtc::Environment &env, bool useTunnel,
+     std::function<void(const State &)> stateUpdated,
+     std::function<void(uint32_t, int)> unknownSsrcPacketReceived,
+     std::function<void(bool)> dataChannelStateUpdated,
+@@ -356,9 +357,15 @@ _anyActivityUpdated(anyActivityUpdated) {
  
      _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
  
--    _socketFactory.reset(new rtc::BasicPacketSocketFactory(_threads->getNetworkThread()->socketserver()));
--    _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
+-    _socketFactory.reset(new webrtc::BasicPacketSocketFactory(_threads->getNetworkThread()->socketserver()));
+-    _networkManager = std::make_unique<webrtc::BasicNetworkManager>(_env, _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
 -    _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
-+    const bool tunnelProxy = IsTunnelProxy(_proxy.get());
-+    if (tunnelProxy) {
++    if (useTunnel) {
 +        _socketFactory = CreateTunnelPacketSocketFactory(_threads->getNetworkThread());
 +        _networkManager = CreateTunnelNetworkManager();
-+    } else {
-+        _socketFactory.reset(new rtc::BasicPacketSocketFactory(_threads->getNetworkThread()->socketserver()));
-+        _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
-+    }
-+    if (tunnelProxy) {
 +        _asyncResolverFactory = CreateTunnelAsyncDnsResolverFactory(_threads->getNetworkThread());
 +    } else {
++        _socketFactory.reset(new webrtc::BasicPacketSocketFactory(_threads->getNetworkThread()->socketserver()));
++        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(_env, _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
 +        _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
 +    }
  
-     _dtlsSrtpTransport = std::make_unique<WrappedDtlsSrtpTransport>(true, fieldTrials, [this](webrtc::RtpPacketReceived const &packet, bool isUnresolved) {
+     _dtlsSrtpTransport = std::make_unique<WrappedDtlsSrtpTransport>(true, _env.field_trials(), [this](webrtc::RtpPacketReceived const &packet, bool isUnresolved) {
          this->RtpPacketReceived_n(packet, isUnresolved);
-@@ -391,6 +441,27 @@ void GroupNetworkManager::resetDtlsSrtpTransport() {
-     flags |=
-         cricket::PORTALLOCATOR_ENABLE_IPV6 |
-         cricket::PORTALLOCATOR_ENABLE_IPV6_ON_WIFI;
-+
-+    const bool tunnelProxy = IsTunnelProxy(_proxy.get());
-+    const bool httpConnectProxy = _proxy && _proxy->protocol == Proxy::Protocol::HttpConnect;
-+    const bool nativeProxy = _proxy && !tunnelProxy;
-+    if (nativeProxy) {
-+        flags |= cricket::PORTALLOCATOR_DISABLE_UDP;
-+        flags |= cricket::PORTALLOCATOR_DISABLE_STUN;
-+        uint32_t candidateFilter = portAllocator->candidate_filter();
-+        candidateFilter &= ~(cricket::CF_REFLEXIVE);
-+        if (httpConnectProxy) {
-+            candidateFilter &= ~(cricket::CF_HOST);
-+        }
-+        portAllocator->SetCandidateFilter(candidateFilter);
-+
-+        rtc::ProxyInfo proxyInfo;
-+        proxyInfo.type = _proxy->protocol == Proxy::Protocol::HttpConnect ? rtc::ProxyType::PROXY_HTTPS : rtc::ProxyType::PROXY_SOCKS5;
-+        proxyInfo.address = rtc::SocketAddress(_proxy->host, _proxy->port);
-+        proxyInfo.username = _proxy->login;
-+        proxyInfo.password = rtc::CryptString(TgCallsCryptStringImpl(_proxy->password));
-+        portAllocator->set_proxy("t/1.0", proxyInfo);
-+    }
-     
-     portAllocator->set_flags(flags);
-     portAllocator->Initialize();
 diff --git a/tgcalls/group/GroupNetworkManager.h b/tgcalls/group/GroupNetworkManager.h
-index cc77c06b198f26735d8e73b48c0b40c74f84a52c..7023709199346a53d5bd7c30edcec4d7b04119cc 100644
+index e9c1f37..2a4aafc 100644
 --- a/tgcalls/group/GroupNetworkManager.h
 +++ b/tgcalls/group/GroupNetworkManager.h
-@@ -20,10 +20,11 @@
+@@ -1,3 +1,4 @@
++#include "TunnelPacketSocketFactory.h"
+ #ifndef TGCALLS_GROUP_NETWORK_MANAGER_H
+ #define TGCALLS_GROUP_NETWORK_MANAGER_H
  
- #include "Message.h"
- #include "ThreadLocalObject.h"
-+#include "../Instance.h"
+@@ -60,7 +61,7 @@ public:
+     static webrtc::CryptoOptions getDefaulCryptoOptions();
  
- namespace rtc {
--class BasicPacketSocketFactory;
--class BasicNetworkManager;
-+class PacketSocketFactory;
-+class NetworkManager;
- class PacketTransportInternal;
- struct NetworkRoute;
- } // namespace rtc
-@@ -66,6 +67,7 @@ public:
-         std::function<void(uint32_t, uint8_t, bool)> audioActivityUpdated,
-         bool zeroAudioLevel,
-         std::function<void(uint32_t)> anyActivityUpdated,
-+        std::unique_ptr<Proxy> proxy,
-         std::shared_ptr<Threads> threads);
-     ~GroupNetworkManager();
- 
-@@ -110,8 +112,9 @@ private:
+     GroupNetworkManager(
+-        const webrtc::Environment &env,
++        const webrtc::Environment &env, bool useTunnel,
+         std::function<void(const State &)> stateUpdated,
+         std::function<void(uint32_t, int)> unknownSsrcPacketReceived,
+         std::function<void(bool)> dataChannelStateUpdated,
+@@ -113,8 +114,8 @@ private:
      std::function<void(uint32_t)> _anyActivityUpdated;
  
-     std::unique_ptr<rtc::NetworkMonitorFactory> _networkMonitorFactory;
--    std::unique_ptr<rtc::BasicPacketSocketFactory> _socketFactory;
--    std::unique_ptr<rtc::BasicNetworkManager> _networkManager;
-+    std::unique_ptr<rtc::PacketSocketFactory> _socketFactory;
-+    std::unique_ptr<rtc::NetworkManager> _networkManager;
-+    std::unique_ptr<Proxy> _proxy;
+     std::unique_ptr<webrtc::NetworkMonitorFactory> _networkMonitorFactory;
+-    std::unique_ptr<webrtc::BasicPacketSocketFactory> _socketFactory;
+-    std::unique_ptr<webrtc::BasicNetworkManager> _networkManager;
++    std::unique_ptr<webrtc::PacketSocketFactory> _socketFactory;
++    std::unique_ptr<webrtc::NetworkManager> _networkManager;
      std::unique_ptr<webrtc::TurnCustomizer> _turnCustomizer;
-     std::unique_ptr<cricket::BasicPortAllocator> _portAllocator;
+     std::unique_ptr<webrtc::BasicPortAllocator> _portAllocator;
      std::unique_ptr<webrtc::AsyncDnsResolverFactoryInterface> _asyncResolverFactory;
-diff --git a/tgcalls/v2/InstanceV2ReferenceImpl.cpp b/tgcalls/v2/InstanceV2ReferenceImpl.cpp
-index 4356d6cb3364fc31215cc24cdd84a0f61c606b8b..7728ca9f88941668a0855b840cf2e318698783cc 100644
---- a/tgcalls/v2/InstanceV2ReferenceImpl.cpp
-+++ b/tgcalls/v2/InstanceV2ReferenceImpl.cpp
-@@ -47,6 +47,7 @@
- #include "ThreadLocalObject.h"
- #include "Manager.h"
- #include "NetworkManager.h"
+diff --git a/tgcalls/v2/InstanceV2CompatImpl.cpp b/tgcalls/v2/InstanceV2CompatImpl.cpp
+index 0d2d395..04034c3 100644
+--- a/tgcalls/v2/InstanceV2CompatImpl.cpp
++++ b/tgcalls/v2/InstanceV2CompatImpl.cpp
+@@ -1,3 +1,5 @@
 +#include "TunnelPacketSocketFactory.h"
- #include "VideoCaptureInterfaceImpl.h"
- #include "platform/PlatformInterface.h"
++#include "voip/Socks5SocketFactory.h"
+ #include "v2/InstanceV2CompatImpl.h"
+ 
  #include "LogSinkImpl.h"
-@@ -110,6 +111,52 @@ static VideoCaptureInterfaceObject *GetVideoCaptureAssumingSameThread(VideoCaptu
-         : nullptr;
- }
- 
-+class CryptStringImpl : public rtc::CryptStringImpl {
-+public:
-+    explicit CryptStringImpl(std::string const &value) :
-+    _value(value) {
-+    }
-+
-+    virtual ~CryptStringImpl() override {
-+    }
-+
-+    virtual size_t GetLength() const override {
-+        return _value.size();
-+    }
-+
-+    virtual void CopyTo(char* dest, bool nullterminate) const override {
-+        memcpy(dest, _value.data(), _value.size());
-+        if (nullterminate) {
-+            dest[_value.size()] = 0;
-+        }
-+    }
-+
-+    virtual std::string UrlEncode() const override {
-+        return _value;
-+    }
-+
-+    virtual CryptStringImpl* Copy() const override {
-+        return new CryptStringImpl(_value);
-+    }
-+
-+    virtual void CopyRawTo(std::vector<unsigned char>* dest) const override {
-+        dest->resize(_value.size());
-+        memcpy(dest->data(), _value.data(), _value.size());
-+    }
-+
-+private:
-+    std::string _value;
-+};
-+
-+rtc::ProxyInfo proxyInfoFromDescriptor(const Proxy &proxy) {
-+    rtc::ProxyInfo proxyInfo;
-+    proxyInfo.type = proxy.protocol == Proxy::Protocol::HttpConnect ? rtc::ProxyType::PROXY_HTTPS : rtc::ProxyType::PROXY_SOCKS5;
-+    proxyInfo.address = rtc::SocketAddress(proxy.host, proxy.port);
-+    proxyInfo.username = proxy.login;
-+    proxyInfo.password = rtc::CryptString(CryptStringImpl(proxy.password));
-+    return proxyInfo;
-+}
-+
- class CreateSessionDescriptionObserverImpl : public webrtc::CreateSessionDescriptionObserver {
- public:
-     CreateSessionDescriptionObserverImpl(std::function<void(std::unique_ptr<webrtc::SessionDescriptionInterface>)> onSuccess, std::function<void(webrtc::RTCError)> onFailure) :
-@@ -691,13 +738,45 @@ public:
-         _peerConnectionObserver = std::make_unique<PeerConnectionDelegateAdapter>(std::move(delegateParameters));
- 
+@@ -629,11 +631,25 @@ public:
          peerConnectionDependencies.observer = _peerConnectionObserver.get();
--        
-+
+ 
          _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
--        _socketFactory = std::make_unique<rtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
--        _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
+-        _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
+-        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(), _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
 -        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, _threads->getNetworkThread()->socketserver(), getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
--        
+-
+-        auto portAllocator = std::make_unique<webrtc::BasicPortAllocator>(webrtc::CreateEnvironment(), _networkManager.get(), _socketFactory.get(), nullptr, _relayPortFactory.get());
++        auto *deviceFactory = _threads->getNetworkThread()->socketserver();
++        webrtc::SocketFactory *reflectorFactory = deviceFactory;
 +        const bool tunnelProxy = IsTunnelProxy(_proxy.get());
++        const bool socksProxy = _proxy && !tunnelProxy;
 +        if (tunnelProxy) {
++            reflectorFactory = nullptr;
 +            _socketFactory = CreateTunnelPacketSocketFactory(_threads->getNetworkThread());
 +            _networkManager = CreateTunnelNetworkManager();
-+            _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, nullptr, getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
 +            peerConnectionDependencies.async_dns_resolver_factory = CreateTunnelAsyncDnsResolverFactory(_threads->getNetworkThread());
 +        } else {
-+            _socketFactory = std::make_unique<rtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
-+            _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
-+            _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, _threads->getNetworkThread()->socketserver(), getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
-+        }
-+
-         auto portAllocator = std::make_unique<cricket::BasicPortAllocator>(_networkManager.get(), _socketFactory.get(), nullptr, _relayPortFactory.get());
-+        const bool httpConnectProxy = _proxy && _proxy->protocol == Proxy::Protocol::HttpConnect;
-+        const bool nativeProxy = _proxy && !tunnelProxy;
-+        if (nativeProxy) {
-+            portAllocator->set_flags(portAllocator->flags() | cricket::PORTALLOCATOR_DISABLE_UDP_RELAY);
-+            if (!_enableP2P || !httpConnectProxy) {
-+                uint32_t flags = portAllocator->flags();
-+                flags |= cricket::PORTALLOCATOR_DISABLE_UDP;
-+                flags |= cricket::PORTALLOCATOR_DISABLE_STUN;
-+                portAllocator->set_flags(flags);
-+
-+                uint32_t candidateFilter = portAllocator->candidate_filter();
-+                candidateFilter &= ~(cricket::CF_REFLEXIVE);
-+                if (httpConnectProxy) {
-+                    candidateFilter &= ~(cricket::CF_HOST);
-+                }
-+                portAllocator->SetCandidateFilter(candidateFilter);
++            if (socksProxy) {
++                _socksSocketFactory = CreateSocks5SocketFactory(deviceFactory, *_proxy);
++                reflectorFactory = _socksSocketFactory.get();
 +            }
-+            portAllocator->set_proxy("t/1.0", proxyInfoFromDescriptor(*_proxy));
++            _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(reflectorFactory);
++            _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(), deviceFactory, _networkMonitorFactory.get());
 +        }
-+
-+        if (!_enableP2P) {
-+            portAllocator->set_flags(portAllocator->flags() | cricket::PORTALLOCATOR_DISABLE_UDP | cricket::PORTALLOCATOR_DISABLE_STUN);
-+            portAllocator->SetCandidateFilter(portAllocator->candidate_filter() & ~(cricket::CF_HOST | cricket::CF_REFLEXIVE));
-+        }
++        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, reflectorFactory, getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
++                auto portAllocator = std::make_unique<webrtc::BasicPortAllocator>(webrtc::CreateEnvironment(), _networkManager.get(), _socketFactory.get(), nullptr, _relayPortFactory.get());
  
          if (getCustomParameterBool(_customParameters, "network_disable_stun_when_unconfigured")) {
              bool hasStunServer = false;
-@@ -729,12 +808,12 @@ public:
+@@ -662,15 +678,21 @@ public:
+             }
+         }
+ 
++        if (socksProxy || !_enableP2P) {
++            auto flags = portAllocator->flags() | webrtc::PORTALLOCATOR_DISABLE_UDP | webrtc::PORTALLOCATOR_DISABLE_STUN;
++            if (socksProxy) flags |= webrtc::PORTALLOCATOR_DISABLE_UDP_RELAY;
++            portAllocator->set_flags(flags);
++            portAllocator->SetCandidateFilter(webrtc::CF_RELAY);
++        }
          peerConnectionDependencies.allocator = std::move(portAllocator);
  
          webrtc::PeerConnectionInterface::RTCConfiguration peerConnectionConfiguration;
 -        if (_enableP2P) {
-+        if (_enableP2P && (!nativeProxy || httpConnectProxy)) {
++        if (_enableP2P && !socksProxy) {
              peerConnectionConfiguration.type = webrtc::PeerConnectionInterface::IceTransportsType::kAll;
          } else {
              peerConnectionConfiguration.type = webrtc::PeerConnectionInterface::IceTransportsType::kRelay;
          }
 -        peerConnectionConfiguration.tcp_candidate_policy = webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyDisabled;
-+        peerConnectionConfiguration.tcp_candidate_policy = (nativeProxy || tunnelProxy) ? webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyEnabled : webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyDisabled;
++        peerConnectionConfiguration.tcp_candidate_policy = _proxy ? webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyEnabled : webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyDisabled;
          peerConnectionConfiguration.enable_ice_renomination = true;
          peerConnectionConfiguration.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
          peerConnectionConfiguration.bundle_policy = webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
-@@ -747,7 +826,10 @@ public:
+@@ -681,12 +703,12 @@ public:
+         peerConnectionConfiguration.prioritize_most_likely_ice_candidate_pairs = true;
+ 
+         for (auto &server : _rtcServers) {
+-            if (server.isTcp) {
++            if ((server.isTcp && (!_proxy || !server.isTurn)) || (socksProxy && (!server.isTurn || !server.isTcp))) {
+                 continue;
+             }
+ 
+             webrtc::SocketAddress address(server.host, server.port);
+-            if (!address.IsComplete()) {
++            if (!address.IsComplete() && (!_proxy || server.login == "reflector" || server.host.empty())) {
+                 RTC_LOG(LS_ERROR) << "Invalid ICE server host: " << server.host;
+                 continue;
+             }
+@@ -702,7 +724,7 @@ public:
+                 webrtc::PeerConnectionInterface::IceServer mappedServer;
+ 
+                 mappedServer.urls.push_back(
+-                    "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port));
++                    "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port) + (server.isTcp ? "?transport=tcp" : ""));
+                 mappedServer.username = server.login;
+                 mappedServer.password = server.password;
+ 
+@@ -2152,8 +2174,9 @@ private:
+     std::unique_ptr<webrtc::TaskQueueFactory> _taskQueueFactory;
+ 
+     std::unique_ptr<webrtc::NetworkMonitorFactory> _networkMonitorFactory;
+-    std::unique_ptr<webrtc::BasicPacketSocketFactory> _socketFactory;
+-    std::unique_ptr<webrtc::BasicNetworkManager> _networkManager;
++    std::unique_ptr<webrtc::SocketFactory> _socksSocketFactory;
++    std::unique_ptr<webrtc::PacketSocketFactory> _socketFactory;
++    std::unique_ptr<webrtc::NetworkManager> _networkManager;
+     std::unique_ptr<webrtc::RelayPortFactoryInterface> _relayPortFactory;
+ 
+     webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> _peerConnectionFactory;
+diff --git a/tgcalls/v2/InstanceV2ReferenceImpl.cpp b/tgcalls/v2/InstanceV2ReferenceImpl.cpp
+index 216b989..ffe4040 100644
+--- a/tgcalls/v2/InstanceV2ReferenceImpl.cpp
++++ b/tgcalls/v2/InstanceV2ReferenceImpl.cpp
+@@ -1,3 +1,5 @@
++#include "TunnelPacketSocketFactory.h"
++#include "voip/Socks5SocketFactory.h"
+ #include "v2/InstanceV2ReferenceImpl.h"
+ 
+ #include "LogSinkImpl.h"
+@@ -789,9 +791,24 @@ public:
+         peerConnectionDependencies.observer = _peerConnectionObserver.get();
+         
+         _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
+-        _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
+-        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(createFieldTrials()), _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
+-        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, _threads->getNetworkThread()->socketserver(), getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
++        auto *deviceFactory = _threads->getNetworkThread()->socketserver();
++        webrtc::SocketFactory *reflectorFactory = deviceFactory;
++        const bool tunnelProxy = IsTunnelProxy(_proxy.get());
++        const bool socksProxy = _proxy && !tunnelProxy;
++        if (tunnelProxy) {
++            reflectorFactory = nullptr;
++            _socketFactory = CreateTunnelPacketSocketFactory(_threads->getNetworkThread());
++            _networkManager = CreateTunnelNetworkManager();
++            peerConnectionDependencies.async_dns_resolver_factory = CreateTunnelAsyncDnsResolverFactory(_threads->getNetworkThread());
++        } else {
++            if (socksProxy) {
++                _socksSocketFactory = CreateSocks5SocketFactory(deviceFactory, *_proxy);
++                reflectorFactory = _socksSocketFactory.get();
++            }
++            _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(reflectorFactory);
++            _networkManager = std::make_unique<webrtc::BasicNetworkManager>(webrtc::CreateEnvironment(createFieldTrials()), deviceFactory, _networkMonitorFactory.get());
++        }
++        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, reflectorFactory, getCustomParameterBoolDefaultTrue(_customParameters, "network_reflector_resolve_remote_candidate_ip"));
+         
+         auto portAllocator = std::make_unique<webrtc::BasicPortAllocator>(webrtc::CreateEnvironment(createFieldTrials()), _networkManager.get(), _socketFactory.get(), nullptr, _relayPortFactory.get());
+ 
+@@ -822,15 +839,21 @@ public:
+             }
+         }
+ 
++        if (socksProxy || !_enableP2P) {
++            auto flags = portAllocator->flags() | webrtc::PORTALLOCATOR_DISABLE_UDP | webrtc::PORTALLOCATOR_DISABLE_STUN;
++            if (socksProxy) flags |= webrtc::PORTALLOCATOR_DISABLE_UDP_RELAY;
++            portAllocator->set_flags(flags);
++            portAllocator->SetCandidateFilter(webrtc::CF_RELAY);
++        }
+         peerConnectionDependencies.allocator = std::move(portAllocator);
+ 
+         webrtc::PeerConnectionInterface::RTCConfiguration peerConnectionConfiguration;
+-        if (_enableP2P) {
++        if (_enableP2P && !socksProxy) {
+             peerConnectionConfiguration.type = webrtc::PeerConnectionInterface::IceTransportsType::kAll;
+         } else {
+             peerConnectionConfiguration.type = webrtc::PeerConnectionInterface::IceTransportsType::kRelay;
+         }
+-        peerConnectionConfiguration.tcp_candidate_policy = webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyDisabled;
++        peerConnectionConfiguration.tcp_candidate_policy = _proxy ? webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyEnabled : webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyDisabled;
+         peerConnectionConfiguration.enable_ice_renomination = true;
+         peerConnectionConfiguration.sdp_semantics = webrtc::SdpSemantics::kUnifiedPlan;
+         peerConnectionConfiguration.bundle_policy = webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
+@@ -843,7 +866,7 @@ public:
          const bool allowHostnameIceServers = getCustomParameterBoolDefaultTrue(_customParameters, "network_reference_allow_hostname_ice_servers");
  
          for (auto &server : _rtcServers) {
 -            if (server.isTcp) {
-+            if (server.isTcp && !nativeProxy && !tunnelProxy) {
-+                continue;
-+            }
-+            if (nativeProxy && server.isTurn && !server.isTcp) {
++            if ((server.isTcp && (!_proxy || !server.isTurn)) || (socksProxy && (!server.isTurn || !server.isTcp))) {
                  continue;
              }
  
-@@ -787,8 +869,11 @@ public:
- 
+@@ -884,7 +907,7 @@ public:
                  webrtc::PeerConnectionInterface::IceServer mappedServer;
  
--                mappedServer.urls.push_back(
+                 mappedServer.urls.push_back(
 -                    "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port));
-+                std::string turnUrl = "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port);
-+                if (server.isTcp) {
-+                    turnUrl += "?transport=tcp";
-+                }
-+                mappedServer.urls.push_back(turnUrl);
++                    "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port) + (server.isTcp ? "?transport=tcp" : ""));
                  mappedServer.username = server.login;
                  mappedServer.password = server.password;
  
-@@ -1268,7 +1353,7 @@ public:
- 
-     void beginSignaling() {
-         _didBeginNegotiation = true;
--        
-+
-         if (_encryptionKey.isOutgoing) {
-             sendLocalDescription();
-         }
-@@ -1448,7 +1533,7 @@ public:
-             }
-         }
-     }
--    
-+
-     void handleRemoteSdp(std::string const &type, std::string const &sdp) {
-         webrtc::SdpParseError sdpParseError;
-         std::unique_ptr<webrtc::SessionDescriptionInterface> remoteDescription(webrtc::CreateSessionDescription(type, sdp, &sdpParseError));
-@@ -2015,12 +2100,12 @@ private:
- 
-     std::unique_ptr<webrtc::RtcEventLogNull> _eventLog;
+@@ -2430,8 +2453,9 @@ private:
      std::unique_ptr<webrtc::TaskQueueFactory> _taskQueueFactory;
--    
-+
-     std::unique_ptr<rtc::NetworkMonitorFactory> _networkMonitorFactory;
--    std::unique_ptr<rtc::BasicPacketSocketFactory> _socketFactory;
--    std::unique_ptr<rtc::BasicNetworkManager> _networkManager;
-+    std::unique_ptr<rtc::PacketSocketFactory> _socketFactory;
-+    std::unique_ptr<rtc::NetworkManager> _networkManager;
-     std::unique_ptr<cricket::RelayPortFactoryInterface> _relayPortFactory;
--    
-+
+     
+     std::unique_ptr<webrtc::NetworkMonitorFactory> _networkMonitorFactory;
+-    std::unique_ptr<webrtc::BasicPacketSocketFactory> _socketFactory;
+-    std::unique_ptr<webrtc::BasicNetworkManager> _networkManager;
++    std::unique_ptr<webrtc::SocketFactory> _socksSocketFactory;
++    std::unique_ptr<webrtc::PacketSocketFactory> _socketFactory;
++    std::unique_ptr<webrtc::NetworkManager> _networkManager;
+     std::unique_ptr<webrtc::RelayPortFactoryInterface> _relayPortFactory;
+     
      webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> _peerConnectionFactory;
-     std::unique_ptr<PeerConnectionDelegateAdapter> _peerConnectionObserver;
-     webrtc::scoped_refptr<webrtc::PeerConnectionInterface> _peerConnection;
 diff --git a/tgcalls/v2/NativeNetworkingImpl.cpp b/tgcalls/v2/NativeNetworkingImpl.cpp
-index da8a8907bcfcfc2e3921c0774663734590d16cc4..40738a4852de730d5dc3fa9b72d133710ccc8cee 100644
+index c91c672..c4fddd9 100644
 --- a/tgcalls/v2/NativeNetworkingImpl.cpp
 +++ b/tgcalls/v2/NativeNetworkingImpl.cpp
-@@ -20,6 +20,7 @@
- #include "SctpDataChannelProviderInterfaceImpl.h"
- #include "StaticThreads.h"
- #include "platform/PlatformInterface.h"
+@@ -1,3 +1,5 @@
 +#include "TunnelPacketSocketFactory.h"
- #include "p2p/base/turn_port.h"
- 
- #include "ReflectorPort.h"
-@@ -66,6 +67,15 @@ private:
-     std::string _value;
- };
- 
-+rtc::ProxyInfo proxyInfoFromDescriptor(const Proxy &proxy) {
-+    rtc::ProxyInfo proxyInfo;
-+    proxyInfo.type = proxy.protocol == Proxy::Protocol::HttpConnect ? rtc::ProxyType::PROXY_HTTPS : rtc::ProxyType::PROXY_SOCKS5;
-+    proxyInfo.address = rtc::SocketAddress(proxy.host, proxy.port);
-+    proxyInfo.username = proxy.login;
-+    proxyInfo.password = rtc::CryptString(CryptStringImpl(proxy.password));
-+    return proxyInfo;
-+}
-+
- class WrappedAsyncPacketSocket : public rtc::AsyncPacketSocket {
- public:
-     WrappedAsyncPacketSocket(std::unique_ptr<rtc::AsyncPacketSocket> &&wrappedSocket) :
-@@ -511,7 +521,12 @@ _dataChannelMessageReceived(configuration.dataChannelMessageReceived) {
++#include "voip/Socks5SocketFactory.h"
+ #include "v2/NativeNetworkingImpl.h"
+ #include "p2p/base/p2p_constants.h"
+ #include "api/environment/environment_factory.h"
+@@ -237,7 +239,16 @@ _dataChannelMessageReceived(configuration.dataChannelMessageReceived) {
      _underlyingSocketFactory = _threads->getNetworkThread()->socketserver();
      
      _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
 -    if (getCustomParameterBool(_customParameters, "network_standalone_reflectors")) {
-+    const bool tunnelProxy = IsTunnelProxy(_proxy);
-+    if (tunnelProxy) {
++    if (IsTunnelProxy(_proxy)) {
++        _underlyingSocketFactory = nullptr;
 +        _socketFactory = CreateTunnelPacketSocketFactory(_threads->getNetworkThread());
 +        _networkManager = CreateTunnelNetworkManager();
-+        _underlyingSocketFactory = nullptr;
++    } else if (_proxy) {
++        _socksSocketFactory = CreateSocks5SocketFactory(_underlyingSocketFactory, *_proxy);
++        _underlyingSocketFactory = _socksSocketFactory.get();
++        _socketFactory = std::make_unique<webrtc::BasicPacketSocketFactory>(_underlyingSocketFactory);
++        _networkManager = std::make_unique<webrtc::BasicNetworkManager>(_env, _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
 +    } else if (getCustomParameterBool(_customParameters, "network_standalone_reflectors")) {
-         _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(std::make_unique<rtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver()), true);
-         _networkManager = std::make_unique<WrappedNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
+         _socketFactory = std::make_unique<WrappedBasicPacketSocketFactory>(std::make_unique<webrtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver()), true);
+         _networkManager = std::make_unique<WrappedNetworkManager>(_env, _networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
      } else {
-@@ -519,7 +534,11 @@ _dataChannelMessageReceived(configuration.dataChannelMessageReceived) {
-         _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
+@@ -245,7 +256,7 @@ _dataChannelMessageReceived(configuration.dataChannelMessageReceived) {
+         _networkManager = std::make_unique<webrtc::BasicNetworkManager>(_env, _threads->getNetworkThread()->socketserver(), _networkMonitorFactory.get());
      }
      
 -    _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
-+    if (tunnelProxy) {
-+        _asyncResolverFactory = CreateTunnelAsyncDnsResolverFactory(_threads->getNetworkThread());
-+    } else {
-+        _asyncResolverFactory = std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
-+    }
++    _asyncResolverFactory = IsTunnelProxy(_proxy) ? CreateTunnelAsyncDnsResolverFactory(_threads->getNetworkThread()) : std::make_unique<webrtc::BasicAsyncDnsResolverFactory>();
      
      if (getCustomParameterBool(_customParameters, "network_use_mtproto")) {
          
-@@ -589,17 +608,25 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
-         cricket::PORTALLOCATOR_ENABLE_IPV6 |
-         cricket::PORTALLOCATOR_ENABLE_IPV6_ON_WIFI;
+@@ -288,7 +299,7 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
+         _turnCustomizer.reset(new TurnCustomizerImpl());
+     }
+     
+-    bool standaloneReflectorMode = getCustomParameterBool(_customParameters, "network_standalone_reflectors");
++    bool standaloneReflectorMode = !_proxy && getCustomParameterBool(_customParameters, "network_standalone_reflectors");
+     
+     uint32_t standaloneReflectorRoleId = 0;
+     if (standaloneReflectorMode) {
+@@ -317,18 +328,20 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
+         webrtc::PORTALLOCATOR_ENABLE_IPV6 |
+         webrtc::PORTALLOCATOR_ENABLE_IPV6_ON_WIFI;
  
 -    if (!_enableTCP) {
-+    const bool tunnelProxy = IsTunnelProxy(_proxy);
-+    const bool httpConnectProxy = _proxy && _proxy->protocol == Proxy::Protocol::HttpConnect;
-+    const bool nativeProxy = _proxy && !tunnelProxy;
-+    if (!_enableTCP && !nativeProxy && !tunnelProxy) {
-         flags |= cricket::PORTALLOCATOR_DISABLE_TCP;
++    if (!_enableTCP && !_proxy) {
+         flags |= webrtc::PORTALLOCATOR_DISABLE_TCP;
      }
      
 -    if (_proxy || !_enableP2P) {
-+    if (!_enableP2P || (nativeProxy && !httpConnectProxy)) {
-         flags |= cricket::PORTALLOCATOR_DISABLE_UDP;
-         flags |= cricket::PORTALLOCATOR_DISABLE_STUN;
++    const bool socksProxy = _proxy && !IsTunnelProxy(_proxy);
++    if (socksProxy || !_enableP2P) {
+         flags |= webrtc::PORTALLOCATOR_DISABLE_UDP;
+         flags |= webrtc::PORTALLOCATOR_DISABLE_STUN;
          uint32_t candidateFilter = _portAllocator->candidate_filter();
--        candidateFilter &= ~(cricket::CF_REFLEXIVE);
-+        // TCP can still gather active host candidates without a listening socket.
-+        candidateFilter &= ~(cricket::CF_HOST | cricket::CF_REFLEXIVE);
+-        candidateFilter &= ~(webrtc::CF_REFLEXIVE);
++        candidateFilter &= ~(webrtc::CF_HOST | webrtc::CF_REFLEXIVE);
          _portAllocator->SetCandidateFilter(candidateFilter);
      }
-+    if (nativeProxy) {
-+        flags |= cricket::PORTALLOCATOR_DISABLE_UDP_RELAY;
-+        _portAllocator->set_proxy("t/1.0", proxyInfoFromDescriptor(*_proxy));
-+    }
      
-     _portAllocator->set_step_delay(cricket::kMinimumStepDelay);
++    if (socksProxy) flags |= webrtc::PORTALLOCATOR_DISABLE_UDP_RELAY;
+     _portAllocator->set_step_delay(webrtc::kMinimumStepDelay);
  
-@@ -611,6 +638,9 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
+     _portAllocator->set_flags(flags);
+@@ -338,6 +351,7 @@ void NativeNetworkingImpl::resetDtlsSrtpTransport() {
+     std::vector<webrtc::RelayServerConfig> turnServers;
  
      for (auto &server : _rtcServers) {
++        if (socksProxy && (!server.isTurn || !server.isTcp)) continue;
          if (server.isTurn) {
-+            if (nativeProxy && !server.isTcp) {
-+                continue;
-+            }
-             turnServers.push_back(cricket::RelayServerConfig(
-                 rtc::SocketAddress(server.host, server.port),
-                 server.login,
-diff --git a/tgcalls/v2/NativeNetworkingImpl.h b/tgcalls/v2/NativeNetworkingImpl.h
-index 6810b0e3b6ded87470b5cc08ff3f56958b9d0343..03bbbad6dcd9ed8f03c5b42f7bf9a55756c36b04 100644
---- a/tgcalls/v2/NativeNetworkingImpl.h
-+++ b/tgcalls/v2/NativeNetworkingImpl.h
-@@ -27,6 +27,8 @@
- namespace rtc {
- class BasicPacketSocketFactory;
- class BasicNetworkManager;
-+class PacketSocketFactory;
-+class NetworkManager;
- class PacketTransportInternal;
- struct NetworkRoute;
- } // namespace rtc
-diff --git a/tgcalls/v2/ReflectorPort.cpp b/tgcalls/v2/ReflectorPort.cpp
-index 90c921a93d65e25c6f301ed28c9e3bf09fa0d2e8..92c97661494da4ee25f4d2f5c26451c6b2af86a4 100644
---- a/tgcalls/v2/ReflectorPort.cpp
-+++ b/tgcalls/v2/ReflectorPort.cpp
-@@ -19,11 +19,13 @@
- #include "rtc_base/logging.h"
- #include "rtc_base/net_helpers.h"
- #include "rtc_base/socket_address.h"
-+#include "rtc_base/socket_adapters.h"
- #include "rtc_base/strings/string_builder.h"
- #include "system_wrappers/include/field_trial.h"
- #include "rtc_base/byte_order.h"
- 
- #include "RawTcpSocket.h"
-+#include "TunnelPacketSocketFactory.h"
- 
- namespace tgcalls {
- 
-@@ -95,6 +97,18 @@ rtc::AsyncPacketSocket *CreateClientRawTcpSocket(
-         << socket->GetError();
-     }
-     
-+    if (proxy_info.type == rtc::PROXY_SOCKS5) {
-+        socket = new rtc::AsyncSocksProxySocket(socket, proxy_info.address,
-+            proxy_info.username, proxy_info.password);
-+    } else if (proxy_info.type == rtc::PROXY_HTTPS) {
-+        auto* proxy_socket = new rtc::AsyncHttpsProxySocket(socket, user_agent,
-+            proxy_info.address, proxy_info.username, proxy_info.password);
-+        proxy_socket->SetForceConnect(true);
-+        socket = proxy_socket;
-+    } else if (proxy_info.type != rtc::PROXY_NONE) {
-+        delete socket;
-+        return nullptr;
-+    }
-     if (socket->Connect(remote_address) < 0) {
-         RTC_LOG(LS_ERROR) << "TCP connect failed with error " << socket->GetError();
-         delete socket;
-@@ -386,10 +400,17 @@ bool ReflectorPort::CreateReflectorClientSocket() {
- 
-         rtc::PacketSocketTcpOptions tcp_options;
-         tcp_options.opts = opts;
--        socket_ = CreateClientRawTcpSocket(
--            underlying_socket_factory_,
--            rtc::SocketAddress(Network()->GetBestIP(), 0), server_address_.address,
--            proxy(), user_agent(), tcp_options);
-+        if (underlying_socket_factory_) {
-+            socket_ = CreateClientRawTcpSocket(
-+                underlying_socket_factory_,
-+                rtc::SocketAddress(Network()->GetBestIP(), 0), server_address_.address,
-+                proxy(), user_agent(), tcp_options);
-+        } else {
-+            tcp_options.opts |= kTunnelTcpRawReflectorOption;
-+            socket_ = socket_factory()->CreateClientTcpSocket(
-+                rtc::SocketAddress(Network()->GetBestIP(), 0), server_address_.address,
-+                proxy(), user_agent(), tcp_options);
-+        }
-     }
- 
-     if (!socket_) {
-diff --git a/tgcalls/v2wasm/CallCoreHost.cpp b/tgcalls/v2wasm/CallCoreHost.cpp
-index 517d7072dfc22fdbe0b930e8c93ca98c37fd6d47..1433cab6840a2128002a4702cfe4f24f92f43154 100644
---- a/tgcalls/v2wasm/CallCoreHost.cpp
-+++ b/tgcalls/v2wasm/CallCoreHost.cpp
-@@ -20,6 +20,7 @@
- 
- #include "AudioDeviceHelper.h"
- #include "EncryptedConnection.h"
-+#include "TunnelPacketSocketFactory.h"
- #include "VideoCaptureInterfaceImpl.h"
- #include "platform/PlatformInterface.h"
- #include "v2/InstanceNetworking.h"
-@@ -303,6 +304,52 @@ private:
- 
- namespace {
- 
-+class CryptStringImpl : public rtc::CryptStringImpl {
-+public:
-+    explicit CryptStringImpl(std::string const &value) :
-+    _value(value) {
-+    }
-+
-+    virtual ~CryptStringImpl() override {
-+    }
-+
-+    virtual size_t GetLength() const override {
-+        return _value.size();
-+    }
-+
-+    virtual void CopyTo(char* dest, bool nullterminate) const override {
-+        memcpy(dest, _value.data(), _value.size());
-+        if (nullterminate) {
-+            dest[_value.size()] = 0;
-+        }
-+    }
-+
-+    virtual std::string UrlEncode() const override {
-+        return _value;
-+    }
-+
-+    virtual CryptStringImpl* Copy() const override {
-+        return new CryptStringImpl(_value);
-+    }
-+
-+    virtual void CopyRawTo(std::vector<unsigned char>* dest) const override {
-+        dest->resize(_value.size());
-+        memcpy(dest->data(), _value.data(), _value.size());
-+    }
-+
-+private:
-+    std::string _value;
-+};
-+
-+rtc::ProxyInfo proxyInfoFromDescriptor(const Proxy &proxy) {
-+    rtc::ProxyInfo proxyInfo;
-+    proxyInfo.type = proxy.protocol == Proxy::Protocol::HttpConnect ? rtc::ProxyType::PROXY_HTTPS : rtc::ProxyType::PROXY_SOCKS5;
-+    proxyInfo.address = rtc::SocketAddress(proxy.host, proxy.port);
-+    proxyInfo.username = proxy.login;
-+    proxyInfo.password = rtc::CryptString(CryptStringImpl(proxy.password));
-+    return proxyInfo;
-+}
-+
- constexpr size_t kMaxDcMessageBytes = 256 * 1024;
- 
- VideoCaptureInterfaceObject *GetVideoCaptureAssumingSameThread(VideoCaptureInterface *videoCapture) {
-@@ -485,6 +532,7 @@ CallCoreHost::CallCoreHost(Descriptor &&descriptor, std::shared_ptr<Threads> thr
- _threads(threads),
- _version(descriptor.version),
- _rtcServers(descriptor.rtcServers),
-+_proxy(std::move(descriptor.proxy)),
- _enableP2P(descriptor.config.enableP2P),
- _encryptionKey(std::move(descriptor.encryptionKey)),
- _customParameters(descriptor.config.customParameters),
-@@ -896,16 +944,35 @@ void CallCoreHost::executePcCreate(json11::Json const &command) {
-     }
- 
-     _networkMonitorFactory = PlatformInterface::SharedInstance()->createNetworkMonitorFactory();
--    _socketFactory = std::make_unique<rtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
--    _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
--    _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, _threads->getNetworkThread()->socketserver(), getCustomParameterBoolDefaultTrue(_parsedCustomParameters, "network_reflector_resolve_remote_candidate_ip"));
--
-     webrtc::PeerConnectionDependencies peerConnectionDependencies(nullptr);
-+    const bool tunnelProxy = IsTunnelProxy(_proxy.get());
-+    const bool nativeProxy = _proxy && !tunnelProxy;
-+    const bool httpConnectProxy = _proxy && _proxy->protocol == Proxy::Protocol::HttpConnect;
-+    const bool resolveRemoteCandidateIp = getCustomParameterBoolDefaultTrue(_parsedCustomParameters, "network_reflector_resolve_remote_candidate_ip");
-+    if (tunnelProxy) {
-+        _socketFactory = CreateTunnelPacketSocketFactory(_threads->getNetworkThread());
-+        _networkManager = CreateTunnelNetworkManager();
-+        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, nullptr, resolveRemoteCandidateIp);
-+        peerConnectionDependencies.async_dns_resolver_factory = CreateTunnelAsyncDnsResolverFactory(_threads->getNetworkThread());
-+    } else {
-+        _socketFactory = std::make_unique<rtc::BasicPacketSocketFactory>(_threads->getNetworkThread()->socketserver());
-+        _networkManager = std::make_unique<rtc::BasicNetworkManager>(_networkMonitorFactory.get(), _threads->getNetworkThread()->socketserver());
-+        _relayPortFactory = std::make_unique<ReflectorRelayPortFactory>(_rtcServers, false, 0, _threads->getNetworkThread()->socketserver(), resolveRemoteCandidateIp);
-+    }
-     _peerConnectionObserver = std::make_unique<v2wasm_detail::PeerConnectionDelegateAdapter>(std::weak_ptr<CallCoreHost>(shared_from_this()), _threads);
-     peerConnectionDependencies.observer = _peerConnectionObserver.get();
- 
-     auto portAllocator = std::make_unique<cricket::BasicPortAllocator>(_networkManager.get(), _socketFactory.get(), nullptr, _relayPortFactory.get());
- 
-+    if (nativeProxy) {
-+        portAllocator->set_flags(portAllocator->flags() | cricket::PORTALLOCATOR_DISABLE_UDP_RELAY);
-+        portAllocator->set_proxy("t/1.0", proxyInfoFromDescriptor(*_proxy));
-+    }
-+    if (!_enableP2P || (nativeProxy && !httpConnectProxy)) {
-+        portAllocator->set_flags(portAllocator->flags() | cricket::PORTALLOCATOR_DISABLE_UDP | cricket::PORTALLOCATOR_DISABLE_STUN);
-+        portAllocator->SetCandidateFilter(portAllocator->candidate_filter() & ~(cricket::CF_HOST | cricket::CF_REFLEXIVE));
-+    }
-+
-     if (getCustomParameterBool(_parsedCustomParameters, "network_disable_stun_when_unconfigured")) {
-         bool hasStunServer = false;
-         for (const auto &server : _rtcServers) {
-@@ -963,6 +1030,8 @@ void CallCoreHost::executePcCreate(json11::Json const &command) {
-         peerConnectionConfiguration.servers.push_back(mappedServer);
-     }
- 
-+    applyRoutePolicy(peerConnectionConfiguration);
-+
-     if (getCustomParameterBool(_parsedCustomParameters, "network_use_mtproto")) {
-         // Host-side by necessity, not preference: EncryptionKey is a secret and
-         // must not cross into the wasm module, so the core cannot own this.
-@@ -1013,6 +1082,87 @@ void CallCoreHost::applyAudioProcessingConfig(json11::Json const &config, std::s
-     _audioProcessing->ApplyConfig(apmConfig);
+             turnServers.push_back(webrtc::RelayServerConfig(
+                 webrtc::SocketAddress(server.host, server.port),
+@@ -530,7 +544,7 @@ void NativeNetworkingImpl::setRemoteParams(PeerIceParameters const &remoteIcePar
  }
  
-+void CallCoreHost::applyRoutePolicy(webrtc::PeerConnectionInterface::RTCConfiguration &configuration) const {
-+    const bool tunnelProxy = IsTunnelProxy(_proxy.get());
-+    const bool nativeProxy = _proxy && !tunnelProxy;
-+    const bool httpConnectProxy = _proxy && _proxy->protocol == Proxy::Protocol::HttpConnect;
-+    // A core may narrow ICE policy, but cannot override the session's P2P opt-out.
-+    if (!_enableP2P || (nativeProxy && !httpConnectProxy)) {
-+        configuration.type = webrtc::PeerConnectionInterface::IceTransportsType::kRelay;
-+    }
-+    if (!_proxy) {
-+        return;
-+    }
-+    configuration.tcp_candidate_policy = webrtc::PeerConnectionInterface::TcpCandidatePolicy::kTcpCandidatePolicyEnabled;
-+    // The native and embedded cores omit TCP servers. Rebuild from the trusted
-+    // descriptor on both creation and reconfiguration without changing their ABI.
-+    configuration.servers.clear();
-+    const bool allowHostnameIceServers = getCustomParameterBoolDefaultTrue(_parsedCustomParameters, "network_reference_allow_hostname_ice_servers");
-+
-+    for (auto &server : _rtcServers) {
-+        if (server.isTcp && !nativeProxy && !tunnelProxy) {
-+            continue;
-+        }
-+        if (nativeProxy && server.isTurn && !server.isTcp) {
-+            continue;
-+        }
-+
-+        rtc::SocketAddress address(server.host, server.port);
-+
-+        // SocketAddress is only "complete" for IP literals, so this check used
-+        // to discard every TURN/STUN server given as a DNS name - which is how
-+        // Cloudflare TURN is configured. With enableP2P=false (kRelay) and TCP
-+        // candidates disabled, a hostname-only server set gathers ZERO
-+        // candidates and the call can never connect.
-+        //
-+        // HostAsURIString() already returns a non-literal host unchanged and
-+        // brackets IPv6 literals, and ParseIceServersOrError resolves names
-+        // itself, so passing the hostname through is all that is needed.
-+        //
-+        // Reflectors are exempt: ReflectorRelayPortFactory matches the
-+        // allocator's relay address against SocketAddress(host, port) by
-+        // equality, which cannot match an unresolved hostname - it would
-+        // return no port at all. Reflectors are always IP literals in
-+        // practice, so this only keeps the previous behaviour for them.
-+        if (!address.IsComplete()) {
-+            const bool isReflector = server.isTurn && server.login == "reflector";
-+            if (!allowHostnameIceServers || isReflector || server.host.empty()) {
-+                RTC_LOG(LS_ERROR) << "Invalid ICE server host: " << server.host;
-+                continue;
-+            }
-+            RTC_LOG(LS_INFO) << "Passing through non-literal ICE server host: " << server.host;
-+        }
-+
-+        if (server.isTurn) {
-+            if (server.login.empty() || server.password.empty()) {
-+                // ParseIceServersOrError returns on the FIRST bad entry, so one
-+                // empty credential would kill the whole list. Skip just this one.
-+                RTC_LOG(LS_ERROR) << "Skipping TURN server with empty credentials: " << server.host;
-+                continue;
-+            }
-+
-+            webrtc::PeerConnectionInterface::IceServer mappedServer;
-+
-+            std::string turnUrl = "turn:" + address.HostAsURIString() + ":" + std::to_string(server.port);
-+            if (server.isTcp) {
-+                turnUrl += "?transport=tcp";
-+            }
-+            mappedServer.urls.push_back(turnUrl);
-+            mappedServer.username = server.login;
-+            mappedServer.password = server.password;
-+
-+            configuration.servers.push_back(mappedServer);
-+        } else {
-+            webrtc::PeerConnectionInterface::IceServer mappedServer;
-+
-+            mappedServer.urls.push_back(
-+                "stun:" + address.HostAsURIString() + ":" + std::to_string(server.port));
-+
-+            configuration.servers.push_back(mappedServer);
-+        }
-+    }
-+}
-+
- void CallCoreHost::executeSetConfiguration(json11::Json const &command) {
-     if (!_peerConnection) {
-         emitErrorEvent("no peer connection", "pc_set_configuration");
-@@ -1041,6 +1191,7 @@ void CallCoreHost::executeSetConfiguration(json11::Json const &command) {
-             configuration.servers.push_back(mappedServer);
-         }
-     }
-+    applyRoutePolicy(configuration);
-     const auto result = _peerConnection->SetConfiguration(configuration);
-     if (!result.ok()) {
-         emitErrorEvent(std::string("SetConfiguration failed: ") + result.message(), "pc_set_configuration");
-diff --git a/tgcalls/v2wasm/CallCoreHost.h b/tgcalls/v2wasm/CallCoreHost.h
-index 8cd1344138874c408c0629ef6191e91120c38758..3da58bb352f78df4f649fb6ef470d15412e736dc 100644
---- a/tgcalls/v2wasm/CallCoreHost.h
-+++ b/tgcalls/v2wasm/CallCoreHost.h
-@@ -60,6 +60,7 @@ private:
-     void disableCoreWithFailure(std::string const &reason);
+ void NativeNetworkingImpl::addCandidates(std::vector<webrtc::Candidate> const &candidates) {
+-    bool standaloneReflectorMode = getCustomParameterBool(_customParameters, "network_standalone_reflectors");
++    bool standaloneReflectorMode = !_proxy && getCustomParameterBool(_customParameters, "network_standalone_reflectors");
+     
+     for (const auto &candidate : candidates) {
+         if (standaloneReflectorMode) {
+@@ -582,7 +596,7 @@ void NativeNetworkingImpl::checkConnectionTimeout() {
+ void NativeNetworkingImpl::candidateGathered(webrtc::IceTransportInternal *transport, const webrtc::Candidate &candidate) {
+     assert(_threads->getNetworkThread()->IsCurrent());
  
-     void executePcCreate(json11::Json const &command);
-+    void applyRoutePolicy(webrtc::PeerConnectionInterface::RTCConfiguration &configuration) const;
-     void applyAudioProcessingConfig(json11::Json const &config, std::string const &commandName);
-     void executeSetConfiguration(json11::Json const &command);
-     void executeCreateDescription(bool isOffer);
-@@ -91,6 +92,7 @@ private:
-     // descriptor
-     std::string _version;
-     std::vector<RtcServer> _rtcServers;
-+    std::unique_ptr<Proxy> _proxy;
-     bool _enableP2P = false;
-     EncryptionKey _encryptionKey;
-     std::string _customParameters;
-@@ -124,8 +126,8 @@ private:
-     // webrtc
-     std::unique_ptr<webrtc::TaskQueueFactory> _taskQueueFactory;
-     std::unique_ptr<rtc::NetworkMonitorFactory> _networkMonitorFactory;
--    std::unique_ptr<rtc::BasicPacketSocketFactory> _socketFactory;
--    std::unique_ptr<rtc::BasicNetworkManager> _networkManager;
-+    std::unique_ptr<rtc::PacketSocketFactory> _socketFactory;
-+    std::unique_ptr<rtc::NetworkManager> _networkManager;
-     std::unique_ptr<cricket::RelayPortFactoryInterface> _relayPortFactory;
-     webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> _peerConnectionFactory;
-     std::unique_ptr<webrtc::PeerConnectionObserver> _peerConnectionObserver;
+-    bool standaloneReflectorMode = getCustomParameterBool(_customParameters, "network_standalone_reflectors");
++    bool standaloneReflectorMode = !_proxy && getCustomParameterBool(_customParameters, "network_standalone_reflectors");
+     if (standaloneReflectorMode && absl::EndsWith(candidate.address().hostname(), ".reflector")) {
+         _pendingLocalStandaloneReflectorCandidates.push_back(candidate);
+         
+diff --git a/tgcalls/v2/NativeNetworkingImpl.h b/tgcalls/v2/NativeNetworkingImpl.h
+index b966130..5cb2989 100644
+--- a/tgcalls/v2/NativeNetworkingImpl.h
++++ b/tgcalls/v2/NativeNetworkingImpl.h
+@@ -1,3 +1,4 @@
++#include "TunnelPacketSocketFactory.h"
+ #ifndef TGCALLS_NATIVE_NETWORKING_IMPL_H
+ #define TGCALLS_NATIVE_NETWORKING_IMPL_H
+ 
+@@ -113,6 +114,7 @@ private:
+     std::function<void(std::string const &)> _dataChannelMessageReceived;
+ 
+     std::unique_ptr<webrtc::NetworkMonitorFactory> _networkMonitorFactory;
++    std::unique_ptr<webrtc::SocketFactory> _socksSocketFactory;
+     webrtc::SocketFactory *_underlyingSocketFactory = nullptr;
+     std::unique_ptr<webrtc::PacketSocketFactory> _socketFactory;
+     std::unique_ptr<webrtc::NetworkManager> _networkManager;
+diff --git a/tgcalls/v2/ReflectorPort.cpp b/tgcalls/v2/ReflectorPort.cpp
+index 99b79f2..b30e92f 100644
+--- a/tgcalls/v2/ReflectorPort.cpp
++++ b/tgcalls/v2/ReflectorPort.cpp
+@@ -1,3 +1,4 @@
++#include "TunnelPacketSocketFactory.h"
+ #include "v2/ReflectorPort.h"
+ 
+ #include <functional>
+@@ -379,9 +380,14 @@ bool ReflectorPort::CreateReflectorClientSocket() {
+         socket_ = owned_socket_.get();
+     } else if (server_address_.proto == webrtc::PROTO_TCP) {
+         RTC_DCHECK(!SharedSocket());
+-        owned_socket_ = CreateClientRawTcpSocket(
+-            underlying_socket_factory_,
+-            webrtc::SocketAddress(Network()->GetBestIP(), 0), server_address_.address);
++        const webrtc::SocketAddress local(Network()->GetBestIP(), 0);
++        if (underlying_socket_factory_) {
++            owned_socket_ = CreateClientRawTcpSocket(underlying_socket_factory_, local, server_address_.address);
++        } else {
++            webrtc::PacketSocketTcpOptions options;
++            options.opts = tgcalls::kTunnelTcpRawReflectorOption;
++            owned_socket_ = socket_factory()->CreateClientTcpSocket(env(), local, server_address_.address, options);
++        }
+         socket_ = owned_socket_.get();
+     }
+ 

@@ -1,5 +1,8 @@
 # Tunnel Integration
 
+This build uses tgnet for every account. The server setting for the Rust MTProto
+engine is ignored until its sessions support tunnel route changes.
+
 ## Purpose
 
 Telegram traffic can be routed through WireGuard or AmneziaWG inside the
@@ -105,15 +108,10 @@ Gradle preparation, CMake/IDE configuration, and static guards share that tree.
 Preparation validates the revision, patches and output content, serializes ABI
 preparations, and fails on incompatible inputs instead of compiling unpatched
 sources. CMake checks that the routed implementations are actual target inputs.
-All private, group/live and native/WASM pump implementations retain the routing
-policy described below. See `patches/tgcalls/README.md` for upstream updates.
-
-The Telegram 13.2.2 merge pins tgcalls at `545f5ae599f8282e1ae3f38aaff166d179d75703`.
-V2 reference and pump paths use upstream's `MtProtoDtlsTransport` and external
-transport security option; these sit above the routed socket factories. Relay
-IPv6 alternatives use the same tunnel route as IPv4, without device-socket
-fallback for unsupported address families. Remote-candidate IP resolution keeps
-upstream's default-on behavior while DNS remains inside the tunnel.
+Telegram 13.4.6 uses the pinned WebRTC m159 submodule. CMake applies
+`patches/webrtc` to the three WebRTC sources that implement socket, network
+enumeration and DNS address-family policy. The remaining WebRTC sources compile
+directly from the submodule. See `patches/tgcalls/README.md` for upstream updates.
 
 ## Java Architecture
 
@@ -380,18 +378,14 @@ Tunnel VoIP behavior:
   STUN/TURN framing;
 - WebRTC TLS socket wrapping in tunnel mode uses `SSLAdapter` over the Go
   tunnel TCP handle; raw reflector TCP does not use TLS wrapping;
-- V2 reference and native/WASM pump networking keep TCP TURN servers with `?transport=tcp` when a
-  tunnel or ordinary proxy is present.
+- V2 reference and compatibility networking keep TCP TURN servers with
+  `?transport=tcp` when a tunnel or ordinary proxy is present.
 
-On arm64, call versions 18.0.0 (native core) and 19.0.0 (embedded WASM core)
-share `v2wasm/CallCoreHost.cpp`. The host owns the descriptor proxy and selects
-tunnel socket/network/DNS factories before creating PeerConnection. Both initial
-creation and later configuration enforce descriptor P2P restrictions and rebuild
-proxy ICE servers from the descriptor, retaining TCP TURN without changing the
-core ABI or embedded module. Legacy reflector TCP also uses the tunnel factory.
-`InstanceV2CompatImpl` and `GroupInstanceReferenceImpl` are compiled upstream
-sources but are not selected by the current Android JNI registration/creation
-paths; registering them requires a routing audit first.
+Android registers the V2 custom and reference private call implementations.
+Both group engines (custom and PeerConnection reference) receive the session's
+tunnel selection, including calls created by `RtcLivePlayer`. RTMP broadcast
+parts are fetched through tgnet. The Android source list no longer builds the
+legacy private network manager or the native/WASM call pump.
 
 Ordinary SOCKS5-for-calls uses CONNECT for both WebRTC TCP and raw reflector
 TCP. It suppresses UDP relay and P2P candidates because UDP ASSOCIATE is not
