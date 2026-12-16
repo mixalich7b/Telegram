@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	awgdevice "github.com/amnezia-vpn/amneziawg-go/device"
-	awgnetstack "github.com/amnezia-vpn/amneziawg-go/tun/netstack"
+	awgdevice "github.com/amnezia-vpn/amneziawg-go/v3/device"
+	awgnetstack "github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	wgdevice "golang.zx2c4.com/wireguard/device"
 	wgnetstack "golang.zx2c4.com/wireguard/tun/netstack"
 )

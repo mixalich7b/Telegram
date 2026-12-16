@@ -2752,6 +2752,16 @@
     <string name="TunnelFailedReconnecting">Tunnel failed, reconnecting</string>
     <string name="AmneziaWGDetails">AmneziaWG Details</string>
     <string name="AmneziaWGJc">AmneziaWG Jc</string>
+    <string name="AmneziaWGPersistentKeepalive">PersistentKeepalive (e.g. 22-30 s)</string>
+    <string name="AmneziaWGHeaderProtectionKey">HeaderProtectionKey (Base64)</string>
+    <string name="AmneziaWGContentPaddingAddition">ContentPaddingAddition (bytes)</string>
+    <string name="AmneziaWGRekeyAfterTime">RekeyAfterTime (seconds)</string>
+    <string name="AmneziaWGRekeyTimeout">RekeyTimeout (seconds)</string>
+    <string name="AmneziaWGRejectAfterTime">RejectAfterTime (seconds)</string>
+    <string name="AmneziaWGKeepaliveTimeout">KeepaliveTimeout (seconds)</string>
+    <string name="AmneziaWGMaxHandshakeAttempts">MaxHandshakeAttempts</string>
+    <string name="AmneziaWGRandomTrailers">RandomTrailers (on/off)</string>
+    <string name="AmneziaWGDisableCookies">DisableCookies (on/off)</string>
     <string name="AmneziaWGJmin">AmneziaWG Jmin</string>
     <string name="AmneziaWGJmax">AmneziaWG Jmax</string>
     <string name="AmneziaWGS1">AmneziaWG S1</string>

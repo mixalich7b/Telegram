@@ -65,8 +65,18 @@ public class WireGuardSettingsActivity extends BaseFragment {
     private static final int FIELD_AMNEZIA_I3 = 23;
     private static final int FIELD_AMNEZIA_I4 = 24;
     private static final int FIELD_AMNEZIA_I5 = 25;
+    private static final int FIELD_AMNEZIA_HEADER_PROTECTION_KEY = 26;
+    private static final int FIELD_AMNEZIA_CONTENT_PADDING = 27;
+    private static final int FIELD_AMNEZIA_REKEY_AFTER_TIME = 28;
+    private static final int FIELD_AMNEZIA_REKEY_TIMEOUT = 29;
+    private static final int FIELD_AMNEZIA_REJECT_AFTER_TIME = 30;
+    private static final int FIELD_AMNEZIA_KEEPALIVE_TIMEOUT = 31;
+    private static final int FIELD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS = 32;
+    private static final int FIELD_AMNEZIA_RANDOM_TRAILERS = 33;
+    private static final int FIELD_AMNEZIA_DISABLE_COOKIES = 34;
     private static final int FIELD_COUNT_COMMON = 10;
-    private static final int FIELD_COUNT_AMNEZIA = 26;
+    private static final int FIELD_COUNT_AMNEZIA = 35;
+    private static final int CONFIG_TEXT_INPUT = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
 
     private static final int DONE_BUTTON = 1;
 
@@ -133,7 +143,10 @@ public class WireGuardSettingsActivity extends BaseFragment {
         addField(context, fieldsContainer, FIELD_PRESHARED_KEY, getString(R.string.WireGuardPresharedKey), currentProfile.presharedKey, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, true);
         addField(context, fieldsContainer, FIELD_ENDPOINT, getString(R.string.WireGuardEndpoint), currentProfile.peerEndpoint, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS | InputType.TYPE_TEXT_VARIATION_URI, false);
         addField(context, fieldsContainer, FIELD_ALLOWED_IPS, getString(R.string.WireGuardAllowedIps), join(currentProfile.allowedIps), InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, false);
-        addField(context, fieldsContainer, FIELD_KEEPALIVE, getString(R.string.WireGuardPersistentKeepalive), String.valueOf(currentProfile.persistentKeepaliveSeconds), InputType.TYPE_CLASS_NUMBER, false);
+        boolean amnezia = currentProfile.protocol == TunnelProtocol.AMNEZIA_WG;
+        addField(context, fieldsContainer, FIELD_KEEPALIVE,
+                getString(amnezia ? R.string.AmneziaWGPersistentKeepalive : R.string.WireGuardPersistentKeepalive),
+                currentProfile.persistentKeepaliveValue(), amnezia ? CONFIG_TEXT_INPUT : InputType.TYPE_CLASS_NUMBER, false);
         if (currentProfile.protocol == TunnelProtocol.AMNEZIA_WG) {
             addField(context, fieldsContainer, FIELD_AMNEZIA_JC, getString(R.string.AmneziaWGJc), intValue(currentProfile.amneziaJc), InputType.TYPE_CLASS_NUMBER, false);
             addField(context, fieldsContainer, FIELD_AMNEZIA_JMIN, getString(R.string.AmneziaWGJmin), intValue(currentProfile.amneziaJmin), InputType.TYPE_CLASS_NUMBER, false);
@@ -151,6 +164,15 @@ public class WireGuardSettingsActivity extends BaseFragment {
             addField(context, fieldsContainer, FIELD_AMNEZIA_I3, getString(R.string.AmneziaWGI3), currentProfile.amneziaI3, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, false, true);
             addField(context, fieldsContainer, FIELD_AMNEZIA_I4, getString(R.string.AmneziaWGI4), currentProfile.amneziaI4, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, false, true);
             addField(context, fieldsContainer, FIELD_AMNEZIA_I5, getString(R.string.AmneziaWGI5), currentProfile.amneziaI5, InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, false, true);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_HEADER_PROTECTION_KEY, getString(R.string.AmneziaWGHeaderProtectionKey), currentProfile.amneziaHeaderProtectionKey, CONFIG_TEXT_INPUT, true);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_CONTENT_PADDING, getString(R.string.AmneziaWGContentPaddingAddition), currentProfile.amneziaContentPaddingAddition, CONFIG_TEXT_INPUT, false);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_REKEY_AFTER_TIME, getString(R.string.AmneziaWGRekeyAfterTime), currentProfile.amneziaRekeyAfterTime, CONFIG_TEXT_INPUT, false);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_REKEY_TIMEOUT, getString(R.string.AmneziaWGRekeyTimeout), currentProfile.amneziaRekeyTimeout, CONFIG_TEXT_INPUT, false);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_REJECT_AFTER_TIME, getString(R.string.AmneziaWGRejectAfterTime), currentProfile.amneziaRejectAfterTime, CONFIG_TEXT_INPUT, false);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_KEEPALIVE_TIMEOUT, getString(R.string.AmneziaWGKeepaliveTimeout), currentProfile.amneziaKeepaliveTimeout, CONFIG_TEXT_INPUT, false);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS, getString(R.string.AmneziaWGMaxHandshakeAttempts), currentProfile.amneziaMaxHandshakeAttempts, CONFIG_TEXT_INPUT, false);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_RANDOM_TRAILERS, getString(R.string.AmneziaWGRandomTrailers), currentProfile.amneziaRandomTrailers, CONFIG_TEXT_INPUT, false);
+            addField(context, fieldsContainer, FIELD_AMNEZIA_DISABLE_COOKIES, getString(R.string.AmneziaWGDisableCookies), currentProfile.amneziaDisableCookies, CONFIG_TEXT_INPUT, false);
         }
 
         checkDoneEnabled();
@@ -304,7 +326,6 @@ public class WireGuardSettingsActivity extends BaseFragment {
         profile.presharedKey = text(FIELD_PRESHARED_KEY);
         profile.peerEndpoint = text(FIELD_ENDPOINT);
         profile.allowedIps = TunnelConfigParser.parseList(text(FIELD_ALLOWED_IPS));
-        profile.persistentKeepaliveSeconds = TextUtils.isEmpty(text(FIELD_KEEPALIVE)) ? WireGuardProfile.DEFAULT_PERSISTENT_KEEPALIVE_SECONDS : Utilities.parseInt(text(FIELD_KEEPALIVE));
         if (profile.protocol == TunnelProtocol.AMNEZIA_WG) {
             profile.amneziaJc = intText(FIELD_AMNEZIA_JC);
             profile.amneziaJmin = intText(FIELD_AMNEZIA_JMIN);
@@ -322,10 +343,23 @@ public class WireGuardSettingsActivity extends BaseFragment {
             profile.amneziaI3 = text(FIELD_AMNEZIA_I3);
             profile.amneziaI4 = text(FIELD_AMNEZIA_I4);
             profile.amneziaI5 = text(FIELD_AMNEZIA_I5);
+            profile.amneziaHeaderProtectionKey = text(FIELD_AMNEZIA_HEADER_PROTECTION_KEY);
+            profile.amneziaContentPaddingAddition = text(FIELD_AMNEZIA_CONTENT_PADDING);
+            profile.amneziaRekeyAfterTime = text(FIELD_AMNEZIA_REKEY_AFTER_TIME);
+            profile.amneziaRekeyTimeout = text(FIELD_AMNEZIA_REKEY_TIMEOUT);
+            profile.amneziaRejectAfterTime = text(FIELD_AMNEZIA_REJECT_AFTER_TIME);
+            profile.amneziaKeepaliveTimeout = text(FIELD_AMNEZIA_KEEPALIVE_TIMEOUT);
+            profile.amneziaMaxHandshakeAttempts = text(FIELD_AMNEZIA_MAX_HANDSHAKE_ATTEMPTS);
+            profile.amneziaRandomTrailers = text(FIELD_AMNEZIA_RANDOM_TRAILERS);
+            profile.amneziaDisableCookies = text(FIELD_AMNEZIA_DISABLE_COOKIES);
         }
-        profile.normalize();
-
-        String validationError = profile.validate();
+        String validationError;
+        try {
+            profile.setPersistentKeepalive(text(FIELD_KEEPALIVE));
+            validationError = profile.validate();
+        } catch (IllegalArgumentException e) {
+            validationError = e.getMessage();
+        }
         if (validationError != null) {
             showDialog(new AlertDialog.Builder(getParentActivity())
                     .setTitle(getString(R.string.TunnelInvalidConfig))

@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"sync"
 
-	awgconn "github.com/amnezia-vpn/amneziawg-go/conn"
+	awgconn "github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	wgconn "golang.zx2c4.com/wireguard/conn"
 )
 

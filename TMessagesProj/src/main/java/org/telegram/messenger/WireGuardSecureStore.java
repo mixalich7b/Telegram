@@ -23,7 +23,8 @@ final class WireGuardSecureStore {
     private static final int PROFILE_MARKER = -1;
     private static final int PROFILE_SCHEMA_V1 = 1;
     private static final int PROFILE_SCHEMA_V2 = 2;
-    private static final int PROFILE_CURRENT_SCHEMA_VERSION = PROFILE_SCHEMA_V2;
+    private static final int PROFILE_SCHEMA_V3 = 3;
+    private static final int PROFILE_CURRENT_SCHEMA_VERSION = PROFILE_SCHEMA_V3;
 
     private static final int ENCRYPTED_MARKER = -2;
     private static final int ENCRYPTED_SCHEMA_V1 = 1;
@@ -105,7 +106,7 @@ final class WireGuardSecureStore {
                 return result;
             }
             int version = data.readByte(false);
-            if (version != PROFILE_SCHEMA_V1 && version != PROFILE_SCHEMA_V2) {
+            if (version < PROFILE_SCHEMA_V1 || version > PROFILE_CURRENT_SCHEMA_VERSION) {
                 return result;
             }
             int count = data.readInt32(false);
@@ -233,6 +234,16 @@ final class WireGuardSecureStore {
         data.writeString(profile.amneziaI5);
         data.writeInt64(profile.createdAt);
         data.writeInt64(profile.updatedAt);
+        data.writeString(profile.amneziaHeaderProtectionKey);
+        data.writeString(profile.amneziaContentPaddingAddition);
+        data.writeString(profile.amneziaRekeyAfterTime);
+        data.writeString(profile.amneziaRekeyTimeout);
+        data.writeString(profile.amneziaRejectAfterTime);
+        data.writeString(profile.amneziaKeepaliveTimeout);
+        data.writeString(profile.amneziaMaxHandshakeAttempts);
+        data.writeString(profile.amneziaRandomTrailers);
+        data.writeString(profile.amneziaDisableCookies);
+        data.writeString(profile.amneziaPersistentKeepalive);
     }
 
     private static WireGuardProfile readProfile(SerializedData data, int version) {
@@ -273,6 +284,18 @@ final class WireGuardSecureStore {
         }
         profile.createdAt = data.readInt64(false);
         profile.updatedAt = data.readInt64(false);
+        if (version >= PROFILE_SCHEMA_V3) {
+            profile.amneziaHeaderProtectionKey = data.readString(false);
+            profile.amneziaContentPaddingAddition = data.readString(false);
+            profile.amneziaRekeyAfterTime = data.readString(false);
+            profile.amneziaRekeyTimeout = data.readString(false);
+            profile.amneziaRejectAfterTime = data.readString(false);
+            profile.amneziaKeepaliveTimeout = data.readString(false);
+            profile.amneziaMaxHandshakeAttempts = data.readString(false);
+            profile.amneziaRandomTrailers = data.readString(false);
+            profile.amneziaDisableCookies = data.readString(false);
+            profile.amneziaPersistentKeepalive = data.readString(false);
+        }
         return profile;
     }
 

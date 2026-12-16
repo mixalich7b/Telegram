@@ -742,7 +742,7 @@ tasks.register("verifyWireGuardStaticGuards") {
             throw new GradleException("Native ConnectionsManager must log MTProto readiness once and reset it for active, blocked, and direct route transitions")
         }
         def tunnelGoText = file("jni/tg_tunnel/go/tg_tunnel.go").text
-        ["golang.zx2c4.com/wireguard", "github.com/amnezia-vpn/amneziawg-go", "startWireGuardRuntime", "startAmneziaWGRuntime", "return 0"].each { token ->
+        ["golang.zx2c4.com/wireguard", "github.com/amnezia-vpn/amneziawg-go/v3", "startWireGuardRuntime", "startAmneziaWGRuntime", "return 0"].each { token ->
             if (!tunnelGoText.contains(token)) {
                 throw new GradleException("Shared Go tunnel bridge must support direct WireGuard and AmneziaWG runtime token '${token}'")
             }
@@ -765,7 +765,7 @@ tasks.register("verifyWireGuardStaticGuards") {
             }
         }
         def amneziaWGModText = file("jni/tg_tunnel/go/go.mod").text
-        ["github.com/amnezia-vpn/amneziawg-go v0.2.18", "go 1.24.4"].each { token ->
+        ["github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116", "go 1.25.0"].each { token ->
             if (!amneziaWGModText.contains(token)) {
                 throw new GradleException("AmneziaWG Go module must stay pinned token '${token}'")
             }

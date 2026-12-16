@@ -14,26 +14,28 @@ final class WireGuardUserspaceConfig {
             return "";
         }
         profile.normalize();
+        if (profile.protocol == TunnelProtocol.AMNEZIA_WG) {
+            profile.normalizeAmneziaExtensions();
+        }
         return build(
                 profile.privateKey,
                 profile.peerPublicKey,
                 profile.presharedKey,
                 profile.peerEndpoint,
-                profile.persistentKeepaliveSeconds,
+                profile.persistentKeepaliveValue(),
                 profile.allowedIps,
-                profile.protocol,
                 profile);
     }
 
     static String build(String privateKey, String peerPublicKey, String presharedKey, String peerEndpoint, int keepaliveSeconds, String[] allowedIps) {
-        return build(privateKey, peerPublicKey, presharedKey, peerEndpoint, keepaliveSeconds, allowedIps, TunnelProtocol.WIREGUARD, null);
+        return build(privateKey, peerPublicKey, presharedKey, peerEndpoint, Integer.toString(keepaliveSeconds), allowedIps, null);
     }
 
-    private static String build(String privateKey, String peerPublicKey, String presharedKey, String peerEndpoint, int keepaliveSeconds, String[] allowedIps, TunnelProtocol protocol, WireGuardProfile profile) {
+    private static String build(String privateKey, String peerPublicKey, String presharedKey, String peerEndpoint, String keepalive, String[] allowedIps, WireGuardProfile profile) {
         StringBuilder builder = new StringBuilder();
         builder.append("private_key=").append(keyToHex(privateKey)).append('\n');
         builder.append("replace_peers=true\n");
-        if (protocol == TunnelProtocol.AMNEZIA_WG && profile != null) {
+        if (profile != null && profile.protocol == TunnelProtocol.AMNEZIA_WG) {
             appendAmneziaWG(builder, profile);
         }
         builder.append("public_key=").append(keyToHex(peerPublicKey)).append('\n');
@@ -41,7 +43,7 @@ final class WireGuardUserspaceConfig {
             builder.append("preshared_key=").append(keyToHex(presharedKey)).append('\n');
         }
         builder.append("endpoint=").append(peerEndpoint).append('\n');
-        builder.append("persistent_keepalive_interval=").append(keepaliveSeconds).append('\n');
+        builder.append("persistent_keepalive_interval=").append(keepalive).append('\n');
         builder.append("replace_allowed_ips=true\n");
         for (String allowedIp : allowedIps) {
             builder.append("allowed_ip=").append(allowedIp).append('\n');
@@ -66,6 +68,17 @@ final class WireGuardUserspaceConfig {
         appendString(builder, "i3", profile.amneziaI3);
         appendString(builder, "i4", profile.amneziaI4);
         appendString(builder, "i5", profile.amneziaI5);
+        if (!profile.amneziaHeaderProtectionKey.isEmpty()) {
+            appendString(builder, "header_protection_key", keyToHex(profile.amneziaHeaderProtectionKey));
+        }
+        appendString(builder, "content_padding_addition", profile.amneziaContentPaddingAddition);
+        appendString(builder, "rekey_after_time", profile.amneziaRekeyAfterTime);
+        appendString(builder, "rekey_timeout", profile.amneziaRekeyTimeout);
+        appendString(builder, "reject_after_time", profile.amneziaRejectAfterTime);
+        appendString(builder, "keepalive_timeout", profile.amneziaKeepaliveTimeout);
+        appendString(builder, "max_handshake_attempts", profile.amneziaMaxHandshakeAttempts);
+        appendString(builder, "random_trailers", profile.amneziaRandomTrailers);
+        appendString(builder, "disable_cookies", profile.amneziaDisableCookies);
     }
 
     private static void appendPositive(StringBuilder builder, String key, int value) {

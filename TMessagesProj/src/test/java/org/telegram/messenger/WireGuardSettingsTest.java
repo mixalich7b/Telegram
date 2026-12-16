@@ -11,6 +11,9 @@ import javax.crypto.spec.SecretKeySpec;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class WireGuardSettingsTest {
@@ -96,12 +99,63 @@ public class WireGuardSettingsTest {
 
     @Test
     public void legacyWireGuardProfileSerializationMigratesToWireGuardProtocol() {
-        byte[] serialized = serializeLegacyV1Profile();
+        byte[] serialized = serializeLegacyProfile(1);
         ArrayList<WireGuardProfile> profiles = WireGuardSecureStore.deserializeProfiles(serialized);
 
         assertEquals(1, profiles.size());
         assertEquals(TunnelProtocol.WIREGUARD, profiles.get(0).protocol);
         assertEquals("legacy", profiles.get(0).id);
+    }
+
+    @Test
+    public void savedAmneziaWG20ProfileKeepsItsOriginalUapi() {
+        WireGuardProfile restored = WireGuardSecureStore.deserializeProfiles(serializeLegacyProfile(2)).get(0);
+        assertEquals(TunnelProtocol.AMNEZIA_WG, restored.protocol);
+        assertEquals(101, restored.createdAt);
+        assertEquals(202, restored.updatedAt);
+        assertNull(restored.validate());
+        String uapi = restored.buildUserspaceConfig();
+        assertTrue(uapi.contains("s4=24\nh1=100-200\n"));
+        assertTrue(uapi.contains("persistent_keepalive_interval=25\n"));
+        assertFalse(uapi.contains("header_protection_key="));
+        assertFalse(uapi.contains("content_padding_addition="));
+        assertFalse(uapi.contains("random_trailers="));
+        assertFalse(uapi.contains("disable_cookies="));
+        assertFalse(uapi.contains("rekey_"));
+        assertFalse(uapi.contains("reject_after_time="));
+        assertFalse(uapi.contains("keepalive_timeout="));
+        assertFalse(uapi.contains("max_handshake_attempts="));
+    }
+
+    @Test
+    public void amneziaWG31FieldsSurviveEncryptedStorageAndReachUapi() throws Exception {
+        WireGuardProfile profile = WireGuardConfigParser.parse(
+                "[Interface]\nPrivateKey = " + key(1) + "\nAddress = 10.7.0.2/32\n"
+                        + "S1 = 12\nS2 = 12\nS3 = 12\nS4 = 12\nHeaderProtectionKey = " + key(4) + "\n"
+                        + "ContentPaddingAddition = 10-20\nRekeyAfterTime = 110-130\nRekeyTimeout = 5-7\n"
+                        + "RejectAfterTime = 180\nKeepaliveTimeout = 8-12\nMaxHandshakeAttempts = 20\n"
+                        + "RandomTrailers = on\nDisableCookies = off\n"
+                        + "[Peer]\nPublicKey = " + key(2) + "\nEndpoint = awg.example.com:51820\n"
+                        + "AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 22-30\n", "Office");
+        WireGuardProfile legacy = WireGuardSecureStore.deserializeProfiles(serializeLegacyProfile(2)).get(0);
+        byte[] serialized = WireGuardSecureStore.serializeProfiles(Arrays.asList(profile, legacy));
+        String encrypted = WireGuardSecureStore.encryptProfiles(serialized, testKey());
+        ArrayList<WireGuardProfile> profiles = WireGuardSecureStore.deserializeProfiles(WireGuardSecureStore.decryptProfiles(encrypted, testKey()));
+
+        assertEquals(2, profiles.size());
+        assertEquals(legacy.buildUserspaceConfig(), profiles.get(1).buildUserspaceConfig());
+        WireGuardProfile restored = profiles.get(0);
+        assertEquals(key(4), restored.amneziaHeaderProtectionKey);
+        String uapi = restored.buildUserspaceConfig();
+        String deviceOptions = "header_protection_key=" + WireGuardUserspaceConfig.keyToHex(key(4)) + "\n"
+                + "content_padding_addition=10-20\nrekey_after_time=110-130\nrekey_timeout=5-7\n"
+                + "reject_after_time=180\nkeepalive_timeout=8-12\nmax_handshake_attempts=20\n"
+                + "random_trailers=true\ndisable_cookies=false\n";
+        assertTrue(uapi.contains(deviceOptions + "public_key="));
+        assertTrue(uapi.contains("endpoint=awg.example.com:51820\npersistent_keepalive_interval=22-30\n"));
+        restored.protocol = TunnelProtocol.WIREGUARD;
+        assertFalse(restored.buildUserspaceConfig().contains("header_protection_key="));
+        assertFalse(restored.buildUserspaceConfig().contains("persistent_keepalive_interval=22-30"));
     }
 
     @Test
@@ -156,13 +210,16 @@ public class WireGuardSettingsTest {
         return new SecretKeySpec(key, "AES");
     }
 
-    private static byte[] serializeLegacyV1Profile() {
+    private static byte[] serializeLegacyProfile(int version) {
         SerializedData data = new SerializedData();
         try {
             data.writeInt32(-1);
-            data.writeByte(1);
+            data.writeByte(version);
             data.writeInt32(1);
             data.writeString("legacy");
+            if (version == 2) {
+                data.writeString("amnezia_wg");
+            }
             data.writeString("Legacy");
             data.writeString(key(1));
             writeStringArray(data, new String[]{"10.7.0.2/32"});
@@ -173,6 +230,14 @@ public class WireGuardSettingsTest {
             data.writeString("wg.example.com:51820");
             writeStringArray(data, new String[]{"0.0.0.0/0"});
             data.writeInt32(25);
+            if (version == 2) {
+                for (int value : new int[]{4, 50, 100, 24, 24, 24, 24}) {
+                    data.writeInt32(value);
+                }
+                for (String value : new String[]{"100-200", "300", "400", "500", "<b 0x0102>", "", "", "", ""}) {
+                    data.writeString(value);
+                }
+            }
             data.writeInt64(101);
             data.writeInt64(202);
             return data.toByteArray();

@@ -94,8 +94,8 @@ AmneziaWG peer.
   - `TMessagesProj/jni/tg_tunnel/go/`
   - exports `tgWg*`, `tgAwg*`, and `tgTunnel*` from one
     `libtg-tunnel-go.so`
-  - pinned AmneziaWG upstream module: `github.com/amnezia-vpn/amneziawg-go v0.2.18`
-  - upstream Go requirement: `go 1.24.4`
+  - pinned AmneziaWG upstream module: `github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116`
+  - upstream Go requirement: `go 1.25.0`
   - `TMessagesProj/jni/CMakeLists.txt`
 - JNI WireGuard runtime:
   - `TMessagesProj/jni/tg_wg/tg_wg_jni.cpp`
@@ -179,8 +179,10 @@ AmneziaWG peer.
 - Profile contents are encrypted separately from `mainconfig`; only route state
   such as enabled/current profile id and tunnel-for-calls belongs in global
   preferences.
-- AmneziaWG `Jc/Jmin/Jmax`, `S1..S4`, `H1..H4`, and `I1..I5` fields are profile
-  contents and must stay inside the encrypted profile blob.
+- All AmneziaWG configuration fields are profile contents and must stay inside
+  the encrypted profile blob, including the 3.0/3.1 fields and keepalive ranges.
+- AmneziaWG profiles with no 3.0/3.1 fields must keep interoperating with 2.0
+  peers, including profiles stored under the previous profile schema.
 - Android bridge builds and host Go tests use `go` from `PATH` with
   `GOTOOLCHAIN=local`. Install Go compatible with `go.mod` in the environment;
   do not download or manage a separate Go toolchain during builds.

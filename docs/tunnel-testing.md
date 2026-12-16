@@ -29,12 +29,12 @@ WireGuard/AmneziaWG wrappers, the shared Go runtime, the tunnel log sink or
 `libtwidget.so` stop publication. Every additional packaged ABI must also have
 all five libraries; Go cache/build entries and separate legacy Go runtimes
 are rejected. Python 3, a host C++17 compiler and Go compatible with the module's
-`go.mod` (currently at least 1.24.4) must be available on `PATH` on the self-hosted
+`go.mod` (currently at least 1.25.0) must be available on `PATH` on the self-hosted
 runner for both `tunnelCheck` and Android builds. Both use `GOTOOLCHAIN=local`;
 install Go in the runner environment before invoking Gradle. Builds do not
 download a Go toolchain.
 
-The CI image in `.github/runner/Dockerfile` installs Go 1.24.4 under
+The CI image in `.github/runner/Dockerfile` installs Go 1.26.4 under
 `/usr/local/go` and adds its `bin` directory to `PATH`. Override `GO_VERSION`
 with a Docker build argument to update it. Rebuild and recreate the runner
 container after changing the image; `entrypoint.sh` prints the installed Go
@@ -103,8 +103,8 @@ JVM unit tests under `TMessagesProj/src/test/java` cover:
 - userspace config generation and key validation;
 - WireGuard and AmneziaWG parser detection, forced-protocol behavior, validation
   errors, and UAPI output;
-- profile serialization, encrypted envelope behavior, schema round trips, and
-  legacy WireGuard profile migration;
+- profile serialization, encrypted envelope behavior, AmneziaWG 3.1 schema
+  round trips, and decoding stored WireGuard and AmneziaWG 2.0 profiles;
 - controller startup, restart, network refresh, fail-closed behavior, and
   aggregation of parallel/sequential tunnel TCP attempts for IPv4-only profiles;
 - eight concurrent download TCP attempts retain the runtime while pending or
@@ -124,8 +124,9 @@ Go bridge tests cover:
 - tunnel DNS lookup, complete TCP writes, and stale runtime-generation socket
   rejection;
 - network-change handling through fake bind refreshes;
-- AmneziaWG `device.IpcSet` acceptance for generated AWG UAPI, including
-  `jc/jmin/jmax`, `s1..s4`, `h1..h4`, and `i1..i5`.
+- AmneziaWG UAPI acceptance with 2.0 options and with every 3.0/3.1 option;
+- bidirectional UDP payload transfer using two local AmneziaWG peers with
+  header protection, content padding and random trailers enabled.
 
 The Gradle Go test tasks keep `GOCACHE` and `GOMODCACHE` under the Gradle
 user home directory, never under `TMessagesProj/jni`.
@@ -389,15 +390,17 @@ APK verification rejects entries containing:
 
 ## Manual Device Validation
 
-Manual validation requires a real WireGuard server, a real AmneziaWG 2.0 server,
-and packet capture or server-side connection logs where possible.
+Manual validation uses WireGuard, AmneziaWG 2.0 and AmneziaWG 3.1 servers, and
+packet capture or server-side connection logs where possible.
 
 Cover these flows:
 
-- migrate an app install with existing WireGuard profiles;
+- migrate an app install with existing WireGuard and AmneziaWG 2.0 profiles and
+  check connectivity with their servers;
 - configure WireGuard and AmneziaWG manually before login;
 - import WireGuard and AmneziaWG config files;
-- scan WireGuard and AmneziaWG QR codes from camera and gallery;
+- scan WireGuard and AmneziaWG QR codes from camera and gallery. Verify that
+  AmneziaWG 3.1 imports populate the same fields as file import and manual entry;
 - restart the app and verify state persists;
 - log in and verify the same settings are available after authorization;
 - switch direct/proxy/WireGuard/AmneziaWG modes and verify mutual exclusion;

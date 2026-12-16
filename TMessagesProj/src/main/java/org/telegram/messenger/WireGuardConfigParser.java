@@ -12,7 +12,9 @@ public final class WireGuardConfigParser {
             "jc", "jmin", "jmax",
             "s1", "s2", "s3", "s4",
             "h1", "h2", "h3", "h4",
-            "i1", "i2", "i3", "i4", "i5"
+            "i1", "i2", "i3", "i4", "i5",
+            "headerprotectionkey", "contentpaddingaddition", "rekeyaftertime", "rekeytimeout",
+            "rejectaftertime", "keepalivetimeout", "maxhandshakeattempts", "randomtrailers", "disablecookies"
     };
 
     private WireGuardConfigParser() {
@@ -34,6 +36,7 @@ public final class WireGuardConfigParser {
         String currentSection = "";
         int interfaceSections = 0;
         int peerSections = 0;
+        String persistentKeepalive = null;
 
         String[] lines = configText.replace("\r\n", "\n").replace('\r', '\n').split("\n");
         for (int i = 0; i < lines.length; i++) {
@@ -62,12 +65,22 @@ public final class WireGuardConfigParser {
             String value = line.substring(equalsIndex + 1).trim();
 
             if (SECTION_INTERFACE.equals(currentSection)) {
-                applyInterfaceValue(profile, key, value, forcedProtocol);
+                if ("persistentkeepalive".equals(key)) {
+                    throw new IllegalArgumentException("PersistentKeepalive must be in Peer section");
+                }
+                if (isAmneziaInterfaceKey(key)) {
+                    markAmneziaWG(profile, forcedProtocol);
+                }
+                applyInterfaceValue(profile, key, value);
             } else if (SECTION_PEER.equals(currentSection)) {
                 if (isAmneziaInterfaceKey(key)) {
                     throw new IllegalArgumentException("AmneziaWG keys must be in Interface section");
                 }
-                applyPeerValue(profile, key, value);
+                if ("persistentkeepalive".equals(key)) {
+                    persistentKeepalive = value;
+                } else {
+                    applyPeerValue(profile, key, value);
+                }
             }
         }
 
@@ -76,6 +89,12 @@ public final class WireGuardConfigParser {
         }
         if (peerSections != 1) {
             throw new IllegalArgumentException("WireGuard config must contain exactly one Peer section");
+        }
+        if (persistentKeepalive != null) {
+            if (persistentKeepalive.indexOf('-') > 0) {
+                markAmneziaWG(profile, forcedProtocol);
+            }
+            profile.setPersistentKeepalive(persistentKeepalive);
         }
 
         profile.name = normalizeName(fallbackName, profile.peerEndpoint, profile.protocol);
@@ -102,7 +121,7 @@ public final class WireGuardConfigParser {
         return values.toArray(new String[0]);
     }
 
-    private static void applyInterfaceValue(WireGuardProfile profile, String key, String value, TunnelProtocol forcedProtocol) {
+    private static void applyInterfaceValue(WireGuardProfile profile, String key, String value) {
         switch (key) {
             case "privatekey":
                 profile.privateKey = value;
@@ -117,68 +136,79 @@ public final class WireGuardConfigParser {
                 profile.mtu = parsePositiveInt(value, "invalid WireGuard MTU");
                 break;
             case "jc":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaJc = parsePositiveInt(value, "invalid AmneziaWG Jc");
                 break;
             case "jmin":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaJmin = parsePositiveInt(value, "invalid AmneziaWG Jmin");
                 break;
             case "jmax":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaJmax = parsePositiveInt(value, "invalid AmneziaWG Jmax");
                 break;
             case "s1":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaS1 = parsePositiveInt(value, "invalid AmneziaWG S1");
                 break;
             case "s2":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaS2 = parsePositiveInt(value, "invalid AmneziaWG S2");
                 break;
             case "s3":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaS3 = parsePositiveInt(value, "invalid AmneziaWG S3");
                 break;
             case "s4":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaS4 = parsePositiveInt(value, "invalid AmneziaWG S4");
                 break;
             case "h1":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaH1 = value;
                 break;
             case "h2":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaH2 = value;
                 break;
             case "h3":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaH3 = value;
                 break;
             case "h4":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaH4 = value;
                 break;
             case "i1":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaI1 = value;
                 break;
             case "i2":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaI2 = value;
                 break;
             case "i3":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaI3 = value;
                 break;
             case "i4":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaI4 = value;
                 break;
             case "i5":
-                markAmneziaWG(profile, forcedProtocol);
                 profile.amneziaI5 = value;
+                break;
+            case "headerprotectionkey":
+                profile.amneziaHeaderProtectionKey = value;
+                break;
+            case "contentpaddingaddition":
+                profile.amneziaContentPaddingAddition = value;
+                break;
+            case "rekeyaftertime":
+                profile.amneziaRekeyAfterTime = value;
+                break;
+            case "rekeytimeout":
+                profile.amneziaRekeyTimeout = value;
+                break;
+            case "rejectaftertime":
+                profile.amneziaRejectAfterTime = value;
+                break;
+            case "keepalivetimeout":
+                profile.amneziaKeepaliveTimeout = value;
+                break;
+            case "maxhandshakeattempts":
+                profile.amneziaMaxHandshakeAttempts = value;
+                break;
+            case "randomtrailers":
+                profile.amneziaRandomTrailers = value;
+                break;
+            case "disablecookies":
+                profile.amneziaDisableCookies = value;
                 break;
         }
     }
@@ -203,9 +233,6 @@ public final class WireGuardConfigParser {
                 break;
             case "endpoint":
                 profile.peerEndpoint = value;
-                break;
-            case "persistentkeepalive":
-                profile.persistentKeepaliveSeconds = parsePositiveInt(value, "invalid WireGuard persistent keepalive");
                 break;
         }
     }

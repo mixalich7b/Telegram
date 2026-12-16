@@ -28,8 +28,9 @@ and defers policy application/reconnect until the last active instance stops.
 ## Protocols
 
 - WireGuard uses `wireguard-go` with `tun/netstack`.
-- AmneziaWG uses `github.com/amnezia-vpn/amneziawg-go v0.2.18` with
-  `tun/netstack`; the pinned module requires Go `1.24.4`.
+- AmneziaWG uses `github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116` with
+  `tun/netstack` and requires Go 1.25 or newer. The runtime supports 3.0/3.1
+  options and interoperates with 2.0 peers when these options are absent.
 
 WireGuard and AmneziaWG use separate JNI wrappers backed by one shared Go
 library, `libtg-tunnel-go.so`. The active profile selects the protocol runtime.
@@ -204,15 +205,16 @@ protected by Android Keystore and `AES/GCM/NoPadding`. Android API 23 or newer
 is required for profile storage support. There is no plaintext
 SharedPreferences fallback.
 
-Encrypted profile schema v2 stores the protocol and AmneziaWG fields. Schema v1
-profiles are read as `protocol=WIREGUARD`.
+Encrypted profile schema v3 adds the 3.0/3.1 fields and a keepalive range.
+Schema v2 profiles retain their AmneziaWG 2.0 settings and scalar keepalive.
+Schema v1 profiles are read as `protocol=WIREGUARD`.
 
 Sensitive profile contents include:
 
 - private key and preshared key;
 - peer endpoint;
 - local addresses, DNS, allowed IPs, MTU, keepalive;
-- AmneziaWG `Jc/Jmin/Jmax`, `S1..S4`, `H1..H4`, and `I1..I5`.
+- all AmneziaWG options, including the header protection key.
 
 Do not log sensitive fields, show them in profile lists, store them in plaintext
 preferences, or commit real profiles.
@@ -239,7 +241,7 @@ Endpoint =
 PersistentKeepalive =
 ```
 
-AmneziaWG fields are accepted only in `[Interface]`:
+AmneziaWG interface fields:
 
 ```ini
 Jc =
@@ -258,7 +260,20 @@ I2 =
 I3 =
 I4 =
 I5 =
+HeaderProtectionKey =
+ContentPaddingAddition =
+RekeyAfterTime =
+RekeyTimeout =
+RejectAfterTime =
+KeepaliveTimeout =
+MaxHandshakeAttempts =
+RandomTrailers =
+DisableCookies =
 ```
+
+`HeaderProtectionKey`, `ContentPaddingAddition`, the five timing options and
+the `[Peer]` `PersistentKeepalive` range come from the [3.0 changelog](https://github.com/amnezia-vpn/amneziawg-go/commit/457d920).
+`RandomTrailers` and `DisableCookies` come from the [3.1 changelog](https://github.com/amnezia-vpn/amneziawg-go/commit/1f50ad7).
 
 Parser behavior:
 
@@ -266,8 +281,8 @@ Parser behavior:
 - whitespace is trimmed;
 - `Address`, `DNS`, and `AllowedIPs` are comma-separated;
 - endpoints can use domains, IPv4 addresses, or bracketed IPv6 addresses;
-- automatic import sets `protocol=AMNEZIA_WG` when any AmneziaWG-specific key is
-  present;
+- automatic import sets `protocol=AMNEZIA_WG` when any AmneziaWG-specific
+  interface field or a `PersistentKeepalive` range is present;
 - standard configs without AmneziaWG keys remain `protocol=WIREGUARD`;
 - forced AmneziaWG parsing can create an AmneziaWG profile from a standard
   WireGuard-shaped config;
@@ -276,8 +291,8 @@ Parser behavior:
 
 Validation:
 
-- common WireGuard keys, endpoint, addresses, allowed IPs, MTU, and keepalive use
-  existing validation;
+- common WireGuard keys, endpoint, addresses, allowed IPs, and MTU use
+  existing validation. WireGuard keepalive uses a scalar in `0..65535`;
 - if any junk-packet field is set, `Jc`, `Jmin`, and `Jmax` must all be positive
   and `Jmin <= Jmax`;
 - `S1..S4` must be non-negative;
@@ -285,11 +300,19 @@ Validation:
 - non-empty `H1..H4` ranges must not overlap;
 - `I1..I5` follow the pinned `amneziawg-go` custom packet grammar: `b`, `t`,
   `r`, `rd`, `rc`, `d`, `ds`, and `dz` tags. `b` requires even-sized hex and
-  `r`/`rd`/`rc`/`dz` lengths are bounded by Java validation.
+  `r`/`rd`/`rc`/`dz` lengths are bounded by Java validation;
+- `HeaderProtectionKey` is Base64 for a 32-byte key. Header protection requires
+  each of `S1`–`S4` to be at least 12 bytes. The key must match on both peers;
+- content padding, timing options and AmneziaWG keepalive accept an unsigned
+  32-bit scalar, an inclusive `start-end` range, or `off`;
+- `RandomTrailers` and `DisableCookies` accept `on`/`off`, `true`/`false` or
+  `1`/`0`. Both peers need matching `RandomTrailers` settings.
 
 AmneziaWG UAPI device keys are emitted before the first `public_key=` line,
 because `public_key` switches the upstream UAPI parser from device configuration
-to peer configuration. Zero or unset AmneziaWG values are omitted.
+to peer configuration. The header key is converted to hex. `PersistentKeepalive`
+is emitted with the peer fields. An unset 3.x option is omitted and uses the
+upstream default. Profiles with only 2.0 settings emit the previous UAPI shape.
 
 Domain peer endpoints are resolved by the Go runtime to `IP:port` before calling
 the upstream UAPI parser. DNS resolution failure keeps startup failed and
@@ -322,7 +345,7 @@ with a linker version script that exports only `tgWg*`, `tgAwg*`, and
 `tgTunnel*` C API symbols; Go runtime and cgo helper symbols remain local.
 
 Android bridge builds and host Go tests use `go` from `PATH`. Install Go compatible
-with the module’s `go.mod` (currently at least 1.24.4) before running Gradle. Both
+with the module’s `go.mod` (currently at least 1.25.0) before running Gradle. Both
 paths set `GOTOOLCHAIN=local`, so an incompatible toolchain fails rather than
 downloading another Go version. Android builds retain module/build caches in the
 native build directory; they do not download or manage a Go toolchain.

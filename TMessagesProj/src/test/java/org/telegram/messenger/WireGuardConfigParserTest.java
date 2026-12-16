@@ -11,6 +11,40 @@ import static org.junit.Assert.assertTrue;
 
 public class WireGuardConfigParserTest {
 
+    private static final String INTERFACE = "[Interface]\nPrivateKey = " + key(1) + "\nAddress = 10.7.0.2/32\n";
+    private static final String PEER = "[Peer]\nPublicKey = " + key(2) + "\nAllowedIPs = 0.0.0.0/0\nEndpoint = awg.example.com:51820\n";
+
+    @Test
+    public void parseAcceptsAmneziaWG31ConfigWithPeerFirst() {
+        String config = PEER + "PersistentKeepalive = 22 - 30\r\n" + INTERFACE
+                + "S1 = 12\nS2 = 12\nS3 = 12\nS4 = 12\n"
+                + "HeaderProtectionKey = " + key(4) + "\n"
+                + "ContentPaddingAddition = 10-20 # transport\n"
+                + "RekeyAfterTime = 110-130\nRekeyTimeout = 5-7\nRejectAfterTime = 180\n"
+                + "KeepaliveTimeout = 8-12\nMaxHandshakeAttempts = 20\n"
+                + "RandomTrailers = ON\nDisableCookies = false\n";
+        assertEquals(TunnelProtocol.AMNEZIA_WG, TunnelConfigParser.parse(config, "file.conf").protocol);
+        assertEquals(TunnelProtocol.AMNEZIA_WG, TunnelConfigParser.parse(config, null).protocol);
+    }
+
+    @Test
+    public void parseDetectsAmneziaWGFromOnlyOneNewSetting() {
+        assertEquals(TunnelProtocol.AMNEZIA_WG, WireGuardConfigParser.parse(INTERFACE + "RandomTrailers = 0\n" + PEER, null).protocol);
+        assertEquals(TunnelProtocol.AMNEZIA_WG, WireGuardConfigParser.parse(PEER + "PersistentKeepalive = 22-30\n" + INTERFACE, null).protocol);
+        assertEquals(0, WireGuardConfigParser.parse(INTERFACE + PEER + "PersistentKeepalive = off\n", null).persistentKeepaliveSeconds);
+    }
+
+    @Test
+    public void parseRejectsMalformedAndMisplacedAmneziaWG31Settings() {
+        assertTrue(expectParseError(INTERFACE + "RandomTrailers = maybe\n" + PEER).getMessage().contains("RandomTrailers"));
+        assertTrue(expectParseError(INTERFACE + "KeepaliveTimeout = 15-10\n" + PEER).getMessage().contains("KeepaliveTimeout"));
+        assertTrue(expectParseError(INTERFACE + "RekeyAfterTime = 4294967296\n" + PEER).getMessage().contains("RekeyAfterTime"));
+        assertTrue(expectParseError(INTERFACE + "HeaderProtectionKey = invalid\n" + PEER).getMessage().contains("HeaderProtectionKey"));
+        assertTrue(expectParseError(INTERFACE + "HeaderProtectionKey = " + key(4) + "\n" + PEER).getMessage().contains("S1"));
+        assertTrue(expectParseError(INTERFACE + PEER + "DisableCookies = on\n").getMessage().contains("Interface"));
+        assertTrue(expectParseError(INTERFACE + PEER + "PersistentKeepalive = 22-30\n", TunnelProtocol.WIREGUARD).getMessage().contains("AmneziaWG keys"));
+    }
+
     @Test
     public void parseAcceptsStandardWireGuardConfig() {
         WireGuardProfile profile = WireGuardConfigParser.parse(

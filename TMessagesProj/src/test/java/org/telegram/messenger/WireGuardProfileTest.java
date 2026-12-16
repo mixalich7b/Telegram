@@ -2,10 +2,25 @@ package org.telegram.messenger;
 
 import org.junit.Test;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class WireGuardProfileTest {
+
+    @Test
+    public void manualKeepaliveInputSupportsAmneziaWGOnlyRanges() {
+        WireGuardProfile profile = new WireGuardProfile();
+        assertThrows(IllegalArgumentException.class, () -> profile.setPersistentKeepalive("22-30"));
+        profile.protocol = TunnelProtocol.AMNEZIA_WG;
+        profile.setPersistentKeepalive("22 - 30");
+        assertEquals("22-30", profile.persistentKeepaliveValue());
+        assertThrows(IllegalArgumentException.class, () -> profile.setPersistentKeepalive("30-22"));
+        profile.setPersistentKeepalive("25");
+        assertEquals(25, profile.persistentKeepaliveSeconds);
+        assertEquals("", profile.amneziaPersistentKeepalive);
+    }
 
     @Test
     public void endpointValidationAcceptsSupportedHosts() {

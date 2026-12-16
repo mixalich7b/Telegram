@@ -15,6 +15,7 @@ public final class WireGuardProfile {
     private static final int MAX_CPS_GENERATED_LENGTH = 65535;
     private static final Pattern CPS_TAG_PATTERN = Pattern.compile("<([^<>]+)>");
     private static final Pattern HEX_PATTERN = Pattern.compile("[0-9a-fA-F]+");
+    private static final Pattern AMNEZIA_RANGE_PATTERN = Pattern.compile("([0-9]+)(?:[ \\t]*-[ \\t]*([0-9]+))?");
 
     public String id;
     public TunnelProtocol protocol;
@@ -44,6 +45,16 @@ public final class WireGuardProfile {
     public String amneziaI3;
     public String amneziaI4;
     public String amneziaI5;
+    public String amneziaHeaderProtectionKey = "";
+    public String amneziaContentPaddingAddition = "";
+    public String amneziaRekeyAfterTime = "";
+    public String amneziaRekeyTimeout = "";
+    public String amneziaRejectAfterTime = "";
+    public String amneziaKeepaliveTimeout = "";
+    public String amneziaMaxHandshakeAttempts = "";
+    public String amneziaRandomTrailers = "";
+    public String amneziaDisableCookies = "";
+    public String amneziaPersistentKeepalive = "";
     public long createdAt;
     public long updatedAt;
 
@@ -101,6 +112,16 @@ public final class WireGuardProfile {
         copy.amneziaI3 = amneziaI3;
         copy.amneziaI4 = amneziaI4;
         copy.amneziaI5 = amneziaI5;
+        copy.amneziaHeaderProtectionKey = amneziaHeaderProtectionKey;
+        copy.amneziaContentPaddingAddition = amneziaContentPaddingAddition;
+        copy.amneziaRekeyAfterTime = amneziaRekeyAfterTime;
+        copy.amneziaRekeyTimeout = amneziaRekeyTimeout;
+        copy.amneziaRejectAfterTime = amneziaRejectAfterTime;
+        copy.amneziaKeepaliveTimeout = amneziaKeepaliveTimeout;
+        copy.amneziaMaxHandshakeAttempts = amneziaMaxHandshakeAttempts;
+        copy.amneziaRandomTrailers = amneziaRandomTrailers;
+        copy.amneziaDisableCookies = amneziaDisableCookies;
+        copy.amneziaPersistentKeepalive = amneziaPersistentKeepalive;
         copy.createdAt = createdAt;
         copy.updatedAt = updatedAt;
         return copy;
@@ -150,8 +171,30 @@ public final class WireGuardProfile {
 
     public String buildUserspaceConfig() {
         normalize();
-        return WireGuardUserspaceConfig.build(
-                this);
+        return WireGuardUserspaceConfig.build(this);
+    }
+
+    public String persistentKeepaliveValue() {
+        if (protocol == TunnelProtocol.AMNEZIA_WG && !amneziaPersistentKeepalive.isEmpty()) {
+            return amneziaPersistentKeepalive;
+        }
+        return Integer.toString(persistentKeepaliveSeconds);
+    }
+
+    public void setPersistentKeepalive(String value) {
+        value = canonicalAmneziaRange(value, "PersistentKeepalive");
+        if (value.isEmpty()) {
+            value = "0";
+        }
+        if (value.indexOf('-') < 0 && parseUint32(value) <= 65535) {
+            persistentKeepaliveSeconds = Integer.parseInt(value);
+            amneziaPersistentKeepalive = "";
+        } else if (protocol == TunnelProtocol.AMNEZIA_WG) {
+            persistentKeepaliveSeconds = DEFAULT_PERSISTENT_KEEPALIVE_SECONDS;
+            amneziaPersistentKeepalive = value;
+        } else {
+            throw new IllegalArgumentException("invalid WireGuard PersistentKeepalive");
+        }
     }
 
     public void normalize() {
@@ -182,6 +225,16 @@ public final class WireGuardProfile {
         amneziaI3 = nullToEmpty(amneziaI3).trim();
         amneziaI4 = nullToEmpty(amneziaI4).trim();
         amneziaI5 = nullToEmpty(amneziaI5).trim();
+        amneziaHeaderProtectionKey = nullToEmpty(amneziaHeaderProtectionKey).trim();
+        amneziaContentPaddingAddition = nullToEmpty(amneziaContentPaddingAddition).trim();
+        amneziaRekeyAfterTime = nullToEmpty(amneziaRekeyAfterTime).trim();
+        amneziaRekeyTimeout = nullToEmpty(amneziaRekeyTimeout).trim();
+        amneziaRejectAfterTime = nullToEmpty(amneziaRejectAfterTime).trim();
+        amneziaKeepaliveTimeout = nullToEmpty(amneziaKeepaliveTimeout).trim();
+        amneziaMaxHandshakeAttempts = nullToEmpty(amneziaMaxHandshakeAttempts).trim();
+        amneziaRandomTrailers = nullToEmpty(amneziaRandomTrailers).trim();
+        amneziaDisableCookies = nullToEmpty(amneziaDisableCookies).trim();
+        amneziaPersistentKeepalive = nullToEmpty(amneziaPersistentKeepalive).trim();
     }
 
     public String getDisplayName() {
@@ -214,7 +267,17 @@ public final class WireGuardProfile {
                 || !nullToEmpty(amneziaI2).trim().isEmpty()
                 || !nullToEmpty(amneziaI3).trim().isEmpty()
                 || !nullToEmpty(amneziaI4).trim().isEmpty()
-                || !nullToEmpty(amneziaI5).trim().isEmpty();
+                || !nullToEmpty(amneziaI5).trim().isEmpty()
+                || !nullToEmpty(amneziaHeaderProtectionKey).trim().isEmpty()
+                || !nullToEmpty(amneziaContentPaddingAddition).trim().isEmpty()
+                || !nullToEmpty(amneziaRekeyAfterTime).trim().isEmpty()
+                || !nullToEmpty(amneziaRekeyTimeout).trim().isEmpty()
+                || !nullToEmpty(amneziaRejectAfterTime).trim().isEmpty()
+                || !nullToEmpty(amneziaKeepaliveTimeout).trim().isEmpty()
+                || !nullToEmpty(amneziaMaxHandshakeAttempts).trim().isEmpty()
+                || !nullToEmpty(amneziaRandomTrailers).trim().isEmpty()
+                || !nullToEmpty(amneziaDisableCookies).trim().isEmpty()
+                || !nullToEmpty(amneziaPersistentKeepalive).trim().isEmpty();
     }
 
     private String validateAmneziaWG() {
@@ -229,6 +292,10 @@ public final class WireGuardProfile {
         }
         if (amneziaS1 < 0 || amneziaS2 < 0 || amneziaS3 < 0 || amneziaS4 < 0) {
             return "invalid AmneziaWG padding";
+        }
+        String extensionsError = validateAmneziaExtensions();
+        if (extensionsError != null) {
+            return extensionsError;
         }
 
         HeaderRange[] ranges = new HeaderRange[]{
@@ -272,6 +339,76 @@ public final class WireGuardProfile {
             return signatureError;
         }
         return validateCps(amneziaI5, "I5");
+    }
+
+    private String validateAmneziaExtensions() {
+        if (!amneziaHeaderProtectionKey.isEmpty()) {
+            try {
+                WireGuardUserspaceConfig.keyToHex(amneziaHeaderProtectionKey);
+            } catch (IllegalArgumentException e) {
+                return "invalid AmneziaWG HeaderProtectionKey";
+            }
+            if (Math.min(Math.min(amneziaS1, amneziaS2), Math.min(amneziaS3, amneziaS4)) < 12) {
+                return "AmneziaWG HeaderProtectionKey requires S1–S4 to be at least 12";
+            }
+        }
+        try {
+            normalizeAmneziaExtensions();
+        } catch (IllegalArgumentException e) {
+            return e.getMessage();
+        }
+        return null;
+    }
+
+    void normalizeAmneziaExtensions() {
+        amneziaContentPaddingAddition = canonicalAmneziaRange(amneziaContentPaddingAddition, "ContentPaddingAddition");
+        amneziaRekeyAfterTime = canonicalAmneziaRange(amneziaRekeyAfterTime, "RekeyAfterTime");
+        amneziaRekeyTimeout = canonicalAmneziaRange(amneziaRekeyTimeout, "RekeyTimeout");
+        amneziaRejectAfterTime = canonicalAmneziaRange(amneziaRejectAfterTime, "RejectAfterTime");
+        amneziaKeepaliveTimeout = canonicalAmneziaRange(amneziaKeepaliveTimeout, "KeepaliveTimeout");
+        amneziaMaxHandshakeAttempts = canonicalAmneziaRange(amneziaMaxHandshakeAttempts, "MaxHandshakeAttempts");
+        amneziaPersistentKeepalive = canonicalAmneziaRange(amneziaPersistentKeepalive, "PersistentKeepalive");
+        amneziaRandomTrailers = canonicalAmneziaBoolean(amneziaRandomTrailers, "RandomTrailers");
+        amneziaDisableCookies = canonicalAmneziaBoolean(amneziaDisableCookies, "DisableCookies");
+    }
+
+    private static String canonicalAmneziaRange(String value, String name) {
+        value = nullToEmpty(value).trim();
+        if (value.isEmpty()) {
+            return "";
+        }
+        if (value.equalsIgnoreCase("off")) {
+            return "0";
+        }
+        Matcher matcher = AMNEZIA_RANGE_PATTERN.matcher(value);
+        if (matcher.matches()) {
+            try {
+                long start = parseUint32(matcher.group(1));
+                String last = matcher.group(2);
+                if (last == null) {
+                    return Long.toString(start);
+                }
+                long end = parseUint32(last);
+                if (start <= end) {
+                    return start + "-" + end;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        throw new IllegalArgumentException("invalid " + name);
+    }
+
+    private static String canonicalAmneziaBoolean(String value, String name) {
+        if (value.isEmpty()) {
+            return "";
+        }
+        if (value.equalsIgnoreCase("on") || value.equalsIgnoreCase("true") || value.equals("1")) {
+            return "true";
+        }
+        if (value.equalsIgnoreCase("off") || value.equalsIgnoreCase("false") || value.equals("0")) {
+            return "false";
+        }
+        throw new IllegalArgumentException("invalid AmneziaWG " + name);
     }
 
     private static HeaderRange parseHeaderRange(String value, String name) {

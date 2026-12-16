@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	awgnetstack "github.com/amnezia-vpn/amneziawg-go/tun/netstack"
+	awgnetstack "github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	wgnetstack "golang.zx2c4.com/wireguard/tun/netstack"
 )
 

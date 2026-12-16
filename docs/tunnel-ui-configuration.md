@@ -85,10 +85,16 @@ AmneziaWG profiles additionally show:
 - junk packets: `Jc`, `Jmin`, `Jmax`;
 - paddings: `S1`, `S2`, `S3`, `S4`;
 - headers: `H1`, `H2`, `H3`, `H4`;
-- signature packets: `I1`, `I2`, `I3`, `I4`, `I5`.
+- signature packets `I1`, `I2`, `I3`, `I4`, `I5`;
+- AmneziaWG 3.0 options `HeaderProtectionKey`, `ContentPaddingAddition`,
+  `RekeyAfterTime`, `RekeyTimeout`, `RejectAfterTime`, `KeepaliveTimeout`, and
+  `MaxHandshakeAttempts`;
+- AmneziaWG 3.1 options `RandomTrailers` and `DisableCookies`.
 
-Manual entry, file import, and QR import use the same parser and validation
-rules. No profile is saved on validation failure.
+Use a scalar or a range like `22-30` for AmneziaWG `PersistentKeepalive`.
+The form accepts the same syntax and validation as file and QR import. Leave
+the 3.0/3.1 fields empty and use scalar keepalive for a 2.0 server. Existing
+2.0 profiles keep their original settings.
 
 ## Import And QR
 
@@ -102,7 +108,8 @@ use the same parser/review path as file import.
 
 Protocol detection belongs to the shared parser:
 
-- configs with AmneziaWG-specific interface keys become AmneziaWG drafts;
+- configs with AmneziaWG-specific interface keys or a peer keepalive range
+  become AmneziaWG drafts;
 - standard configs without AmneziaWG keys become WireGuard drafts;
 - `TYPE_QR_LOGIN` remains separate and keeps its `tg://login?token=` guard.
 

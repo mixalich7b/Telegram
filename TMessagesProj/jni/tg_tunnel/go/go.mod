@@ -1,8 +1,8 @@
 module org.telegram.messenger/tg_tunnel
 
-go 1.24.4
+go 1.25.0
 
-require github.com/amnezia-vpn/amneziawg-go v0.2.18
+require github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20261116
 
 require golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb
 
